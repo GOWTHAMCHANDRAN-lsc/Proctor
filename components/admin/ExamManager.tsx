@@ -1,7 +1,10 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Batch, Exam, ExamMailKind, Question, QuestionType, Student, NotificationTemplate, UserRole, CompanyDirectoryRecord } from '../../types';
 import { Plus, Trash2, Save, FileSpreadsheet, Upload, Download, CheckCircle, AlertCircle, Share2, Calendar, Clock, XCircle, FileWarning, Users, Search, Lock, Mail, Send, Loader2, Shuffle, Bell, ListOrdered, Eye, Copy, Monitor, Tablet, Smartphone, Pencil, Award, Library, Camera, Mic, Maximize, ShieldCheck, ShieldOff, Info, MessageCircle } from 'lucide-react';
-import type { DeviceType, NotifyJob, ProctoringMode, QuestionBank, QuestionBankDetail, WhatsAppStatus } from '../../types';
+import type { AutoNotification, DeviceType, NotificationConfig, NotifyJob, ProctoringMode, QuestionBank, QuestionBankDetail, WhatsAppStatus } from '../../types';
+import {
+  AutoNotificationsEditor, autoNotificationBadge, autoNotificationProblems, autoNotificationsPayload, copyAutoNotifications, prepareAutoNotificationsForEdit,
+} from './AutoNotificationsEditor';
 import { SendProgressDialog } from './SendProgressDialog';
 import type { SendRequest } from './SendProgressDialog';
 import { ExamTake } from '../student/ExamTake';
@@ -262,10 +265,12 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       status: 'DRAFT',
       notificationConfig: {
         enabled: false,
-        reminders: { hours24: true, hours1: true },
+        reminders: { hours24: false, hours1: false },
         customSubject: '',
         customMessage: '',
       },
+      // Automatic notifications (AutoNotificationsEditor): none until the admin adds one.
+      autoNotifications: [],
     };
   };
   const [isCreating, setIsCreating] = useState(false);
@@ -335,6 +340,26 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   
   // New Exam State — seeded from the configurable defaults.
   const [newExam, setNewExam] = useState<Partial<Exam>>(buildExamDefaults);
+  // Automatic notifications: the rows as stored (by id) and the start time the editor opened with, to
+  // tell new/changed rows apart and to re-check relative rows when the start moves. Statuses shown in
+  // the editor come from here (refreshed from the server when an exam is opened), not from the draft.
+  const [autoLoaded, setAutoLoaded] = useState<Map<number, AutoNotification>>(() => new Map());
+  const autoLoadedStartRef = useRef<number | undefined>(undefined);
+  // The old 24h / 1h reminder switches were turned into (switched-off) rows when the editor opened.
+  const [autoConvertedLegacy, setAutoConvertedLegacy] = useState(false);
+  // The legacy invitation wording (notificationConfig.customSubject/customMessage) sub-section.
+  const [showInviteWording, setShowInviteWording] = useState(false);
+  // Edit the legacy invitation wording, creating notificationConfig on an exam that has none.
+  const setInviteWording = (patch: Partial<NotificationConfig>) => setNewExam(prev => ({
+    ...prev,
+    notificationConfig: {
+      enabled: prev.notificationConfig?.enabled ?? false,
+      reminders: prev.notificationConfig?.reminders ?? { hours24: false, hours1: false },
+      customSubject: prev.notificationConfig?.customSubject ?? '',
+      customMessage: prev.notificationConfig?.customMessage ?? '',
+      ...patch,
+    },
+  }));
 
   // "Add from Question Bank" picker. Banks belong to one company (a super admin sees the company
   // picked above). Adding a bank appends ALL of its questions, linked rather than copied: they keep
@@ -1198,6 +1223,16 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         alert("Duration must be a whole number of minutes (at least 1).");
         return;
     }
+    // Automatic notifications: a row that would wait to send must still be ahead of now and before the
+    // exam ends (the server checks the same); a switched-off row can always be saved.
+    const autoProblems = autoNotificationProblems(newExam.autoNotifications || [], {
+      startTime: newExam.startTime, endTime: newExam.endTime, status: newExam.status, waReadyFor,
+      loaded: autoLoaded, startChanged: autoLoadedStartRef.current !== undefined && autoLoadedStartRef.current !== newExam.startTime,
+    });
+    if (autoProblems.length > 0) {
+        alert(`Please fix the automatic notifications before saving:\n\n${autoProblems.join('\n')}`);
+        return;
+    }
 
     // With sections on, the API persists ONLY the questions listed inside a section. A question whose
     // sectionId matches no section would be silently dropped while still counted in totalMarks, so
@@ -1231,6 +1266,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         ...(newExam.assignedStudentIds || []),
         ...getStudentIdsForBatchIds(newExam.assignedBatchIds || []),
       ])),
+      autoNotifications: autoNotificationsPayload(newExam.autoNotifications || []),
     };
 
     setSavingExam(true);
@@ -1329,14 +1365,37 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         },
         notificationConfig: exam.notificationConfig || {
         enabled: false,
-        reminders: { hours24: true, hours1: true },
+        reminders: { hours24: false, hours1: false },
         customSubject: `Reminder: ${exam.title}`,
         customMessage: 'Please ensure your environment is ready 15 minutes before the exam starts.'
       }
     };
+    // Automatic notifications. The old 24h / 1h switches (stored, never sent) become switched-off rows
+    // and are cleared in the draft, so the next save stores the rows instead of the old flags.
+    const auto = prepareAutoNotificationsForEdit(exam);
+    editable.autoNotifications = auto.rows;
+    if (auto.convertedLegacy && editable.notificationConfig) {
+      editable.notificationConfig = { ...editable.notificationConfig, enabled: false, reminders: { hours24: false, hours1: false } };
+    }
+    setAutoConvertedLegacy(auto.convertedLegacy);
+    setAutoLoaded(new Map((exam.autoNotifications || []).filter(r => r.id).map(r => [r.id as number, r])));
+    autoLoadedStartRef.current = exam.startTime;
+    setShowInviteWording(false);
     setNewExam(editable);
     setAttachmentDraft(null);
     editorSnapshotRef.current = JSON.stringify(editable);
+    // What the worker did since the list loaded (sent / skipped / waiting): refresh the statuses only
+    // (the draft keeps the admin's edits) and the card's copy.
+    if ((exam.autoNotifications || []).length > 0) {
+      const scope = isSuperAdmin && effectiveCompanyId ? `&companyId=${effectiveCompanyId}` : '';
+      apiGet<{ autoNotifications: AutoNotification[] }>(`exams.php?schedules=${encodeURIComponent(exam.id)}${scope}`)
+        .then(res => {
+          const fresh = res?.autoNotifications || [];
+          setAutoLoaded(new Map(fresh.filter(r => r.id).map(r => [r.id as number, r])));
+          onUpdateExams(prev => prev.map(e => (e.id === exam.id ? { ...e, autoNotifications: fresh } : e)));
+        })
+        .catch(e => console.error('Could not refresh the automatic notifications:', e));
+    }
     if (exam.sections && exam.sections.length > 0) {
       setActiveSectionId(exam.sections[0].id);
     } else {
@@ -1357,6 +1416,10 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     const fresh = buildExamDefaults();
     setNewExam(fresh);
     setAttachmentDraft(null);
+    setAutoLoaded(new Map());
+    autoLoadedStartRef.current = undefined;
+    setAutoConvertedLegacy(false);
+    setShowInviteWording(false);
     editorSnapshotRef.current = JSON.stringify(fresh);
     setUploadStatus('IDLE');
     setCsvErrors([]);
@@ -1433,6 +1496,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       notAttemptedCount: 0,
       mailTemplates: {},
       mailAttachment: null,
+      // The copy gets its own rows (no ids / results); ones that do not fit its new dates are switched off.
+      autoNotifications: copyAutoNotifications(source.autoNotifications, startTime, endTime),
       notificationConfig: {
         enabled: false,
         reminders: source.notificationConfig?.reminders || { hours24: false, hours1: false },
@@ -2194,6 +2259,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         pendingInviteCount: 0,
         notAttemptedCount: 0,
         mailTemplates: {},
+        // Fresh rows from the file's settings; ones that do not fit the exam's dates are switched off.
+        autoNotifications: copyAutoNotifications(raw.autoNotifications, Number(raw.startTime), Number(raw.endTime)),
       };
 
       try {
@@ -2504,6 +2571,10 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                       timezone: newTz,
                       startTime: reinterpret(newExam.startTime),
                       endTime: reinterpret(newExam.endTime),
+                      // Exact-time automatic notifications keep their wall-clock time too.
+                      autoNotifications: (newExam.autoNotifications || []).map(r => (r.timing === 'ABSOLUTE' && typeof r.sendAt === 'number'
+                        ? { ...r, sendAt: reinterpret(r.sendAt) ?? r.sendAt }
+                        : r)),
                     });
                   }}
                 >
@@ -3331,165 +3402,107 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
             </div>
             
-            {/* Email Notifications Config */}
-            <div className="lsc-panel p-6 space-y-4">
-                <div className="flex justify-between items-start">
-                    <div>
-                        <h3 className="font-semibold text-slate-800 flex items-center gap-2">
-                            <Bell size={16} /> Email Notifications
-                        </h3>
-                        <p className="text-xs text-slate-500 mt-1">Configure automated reminders sent to students.</p>
-                    </div>
-                    <label className="relative inline-flex items-center cursor-pointer">
-                        <input 
-                            type="checkbox" 
-                            className="sr-only peer"
-                            checked={newExam.notificationConfig?.enabled ?? false}
-                            onChange={e => setNewExam({
-                                ...newExam, 
-                                notificationConfig: {
-                                    enabled: e.target.checked,
-                                    reminders: newExam.notificationConfig?.reminders || { hours24: true, hours1: true },
-                                    customSubject: newExam.notificationConfig?.customSubject || `Reminder: ${newExam.title || '{ExamTitle}'}`,
-                                    customMessage: newExam.notificationConfig?.customMessage || "Hello {StudentName},\n\nThis is a reminder for your upcoming exam: {ExamTitle}.\nIt is scheduled to start at {StartTime}.\n\nPlease ensure your system is ready.\n\nGood luck!"
-                                }
-                            })}
-                        />
-                        <div className="w-9 h-5 bg-slate-200 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-[var(--lsc-primary)]"></div>
-                    </label>
-                </div>
-                
-                {newExam.notificationConfig?.enabled && (
-                    <div className="space-y-4 animate-in fade-in slide-in-from-top-2 pt-2">
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                            <label className={`flex items-center gap-3 p-3 rounded-lg border cursor-pointer transition-colors ${newExam.notificationConfig.reminders.hours24 ? 'bg-blue-50 border-blue-200' : 'bg-slate-50 border-slate-100 hover:bg-slate-100'}`}>
-                                <input 
-                                    type="checkbox" 
-                                    className="w-4 h-4 text-blue-600 rounded"
-                                    checked={newExam.notificationConfig.reminders.hours24}
-                                    onChange={e => setNewExam({
-                                        ...newExam,
-                                        notificationConfig: {
-                                            ...newExam.notificationConfig!,
-                                            reminders: { ...newExam.notificationConfig!.reminders, hours24: e.target.checked }
-                                        }
-                                    })}
-                                />
-                                <span className="text-sm font-medium text-slate-700">24 Hours Before</span>
-                            </label>
-                            <label className={`flex items-center gap-3 p-3 rounded-lg border cursor-pointer transition-colors ${newExam.notificationConfig.reminders.hours1 ? 'bg-blue-50 border-blue-200' : 'bg-slate-50 border-slate-100 hover:bg-slate-100'}`}>
-                                <input 
-                                    type="checkbox" 
-                                    className="w-4 h-4 text-blue-600 rounded"
-                                    checked={newExam.notificationConfig.reminders.hours1}
-                                    onChange={e => setNewExam({
-                                        ...newExam,
-                                        notificationConfig: {
-                                            ...newExam.notificationConfig!,
-                                            reminders: { ...newExam.notificationConfig!.reminders, hours1: e.target.checked }
-                                        }
-                                    })}
-                                />
-                                <span className="text-sm font-medium text-slate-700">1 Hour Before</span>
-                            </label>
-                        </div>
-                        
-                        {templates.length > 0 && (
-                          <div className="pt-2">
-                            <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Use Template</label>
-                            <select
-                              className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm bg-white"
-                              value={selectedTemplateId ?? ''}
-                              onChange={e => {
-                                const val = e.target.value;
-                                if (!val) {
-                                  setSelectedTemplateId(null);
-                                  return;
-                                }
-                                const tpl = templates.find(t => t.id === Number(val));
-                                if (!tpl) return;
-                                setSelectedTemplateId(tpl.id);
-                                setNewExam({
-                                  ...newExam,
-                                  notificationConfig: {
-                                    ...newExam.notificationConfig!,
-                                    customSubject: tpl.subject || newExam.notificationConfig!.customSubject,
-                                    customMessage: tpl.body
-                                  }
-                                });
-                              }}
-                            >
-                              <option value="">Select a template</option>
-                              {templates.map(tpl => (
-                                <option key={tpl.id} value={tpl.id}>
-                                  {tpl.name}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        )}
-
-                        <div className="space-y-3 pt-2">
-                            <div>
-                                <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Email Subject</label>
-                                <input 
-                                    type="text" 
-                                    className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm transition-shadow"
-                                    placeholder="e.g. Reminder: {ExamTitle}"
-                                    value={newExam.notificationConfig.customSubject}
-                                    onChange={e => setNewExam({
-                                        ...newExam,
-                                        notificationConfig: {
-                                            ...newExam.notificationConfig!,
-                                            customSubject: e.target.value
-                                        }
-                                    })}
-                                />
-                            </div>
-                             <div>
-                                <label id="exam-notification-message-label" className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Message Body</label>
-                                <RichTextEditor
-                                    ariaLabelledBy="exam-notification-message-label"
-                                    rows={5}
-                                    value={newExam.notificationConfig.customMessage || ''}
-                                    onChange={value => setNewExam(prev => (prev.notificationConfig
-                                        ? { ...prev, notificationConfig: { ...prev.notificationConfig, customMessage: value } }
-                                        : prev))}
-                                />
-                                <div className="mt-2 flex flex-wrap gap-2">
-                                    {['{StudentName}', '{ExamTitle}', '{StartTime}', '{Link}'].map(tag => (
-                                        <button 
-                                            key={tag}
-                                            onClick={() => setNewExam({
-                                                ...newExam,
-                                                notificationConfig: {
-                                                    ...newExam.notificationConfig!,
-                                                    customMessage: (newExam.notificationConfig!.customMessage || '') + tag
-                                                }
-                                            })}
-                                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-mono rounded border border-slate-200 transition-colors"
-                                            title="Click to insert"
-                                        >
-                                            {tag}
-                                        </button>
-                                    ))}
-                                </div>
-                            </div>
-                        </div>
-
-                        <div className="pt-2">
-                            <button
-                                type="button"
-                                onClick={() => setShowMailPreview(true)}
-                                className="w-full py-2.5 bg-white border border-slate-200 text-slate-700 rounded-lg font-medium text-sm hover:bg-slate-50 flex justify-center items-center gap-2 shadow-sm"
-                            >
-                                <Eye size={16} />
-                                Preview Email
-                            </button>
-                        </div>
-                    </div>
+            {/* Automatic notifications (replaces the old "Email Notifications" panel, whose 24h / 1h
+                switches were stored but never sent anything). The old panel's invitation wording
+                (notificationConfig.customSubject / customMessage) is still the fallback text of the
+                invitation email (services/examEmail.ts, api/exam_mail_render.php) when the Emails
+                section has no saved invitation, so it stays editable in the sub-section below. */}
+            <AutoNotificationsEditor
+              rows={newExam.autoNotifications || []}
+              onChange={rows => setNewExam(prev => ({ ...prev, autoNotifications: rows }))}
+              exam={{ startTime: newExam.startTime, endTime: newExam.endTime, timezone: newExam.timezone, status: newExam.status }}
+              waReadyFor={waReadyFor}
+              loaded={autoLoaded}
+              startChanged={autoLoadedStartRef.current !== undefined && autoLoadedStartRef.current !== newExam.startTime}
+              convertedLegacy={autoConvertedLegacy}
+            >
+              <div className="border-t border-slate-100 pt-3">
+                <button
+                  type="button"
+                  onClick={() => setShowInviteWording(v => !v)}
+                  aria-expanded={showInviteWording}
+                  className="text-xs font-semibold text-slate-600 hover:text-slate-800 flex items-center gap-1"
+                >
+                  <Mail size={13} /> Invitation wording {showInviteWording ? '▾' : '▸'}
+                </button>
+                {!showInviteWording && (newExam.notificationConfig?.customSubject || newExam.notificationConfig?.customMessage) && (
+                  <p className="text-[11px] text-slate-400 mt-1">Custom invitation wording is set.</p>
                 )}
-            </div>
+                {showInviteWording && (
+                  <div className="space-y-3 pt-3">
+                    <p className="text-xs text-slate-500">
+                      Used for the invitation email (manual and automatic) when the Emails section has no custom invitation text of its own.
+                      Reminders use the Emails section’s reminder text.
+                    </p>
+                    {templates.length > 0 && (
+                      <div>
+                        <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Use Template</label>
+                        <select
+                          className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm bg-white"
+                          value={selectedTemplateId ?? ''}
+                          onChange={e => {
+                            const val = e.target.value;
+                            if (!val) {
+                              setSelectedTemplateId(null);
+                              return;
+                            }
+                            const tpl = templates.find(t => t.id === Number(val));
+                            if (!tpl) return;
+                            setSelectedTemplateId(tpl.id);
+                            setInviteWording({ customSubject: tpl.subject || newExam.notificationConfig?.customSubject || '', customMessage: tpl.body });
+                          }}
+                        >
+                          <option value="">Select a template</option>
+                          {templates.map(tpl => (
+                            <option key={tpl.id} value={tpl.id}>{tpl.name}</option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Email Subject</label>
+                      <input
+                        type="text"
+                        className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm transition-shadow"
+                        placeholder="e.g. Your Exam Invitation — {ExamTitle}"
+                        value={newExam.notificationConfig?.customSubject || ''}
+                        onChange={e => setInviteWording({ customSubject: e.target.value })}
+                      />
+                    </div>
+                    <div>
+                      <label id="exam-notification-message-label" className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Message Body</label>
+                      <RichTextEditor
+                        ariaLabelledBy="exam-notification-message-label"
+                        rows={5}
+                        value={newExam.notificationConfig?.customMessage || ''}
+                        onChange={value => setInviteWording({ customMessage: value })}
+                      />
+                      <div className="mt-2 flex flex-wrap gap-2">
+                        {['{StudentName}', '{ExamTitle}', '{StartTime}', '{Link}'].map(tag => (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => setInviteWording({ customMessage: (newExam.notificationConfig?.customMessage || '') + tag })}
+                            className="px-2 py-1 bg-slate-100 hover:bg-slate-200 text-slate-600 text-[10px] font-mono rounded border border-slate-200 transition-colors"
+                            title="Click to insert"
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowMailPreview(true)}
+                      className="w-full py-2.5 bg-white border border-slate-200 text-slate-700 rounded-lg font-medium text-sm hover:bg-slate-50 flex justify-center items-center gap-2 shadow-sm"
+                    >
+                      <Eye size={16} />
+                      Preview Email
+                    </button>
+                  </div>
+                )}
+              </div>
+            </AutoNotificationsEditor>
 
             <button 
                 onClick={() => {
@@ -4339,7 +4352,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
             {finishedSend.email.failed + finishedSend.whatsapp.failed === 0
               ? <CheckCircle size={16} className="text-teal-600 shrink-0" />
               : <AlertCircle size={16} className="text-amber-500 shrink-0" />}
-            {finishedSend.kind === 'REMINDER' ? 'Reminders' : 'Invitations'} {finishedSend.status === 'CANCELLED' ? 'stopped' : 'finished'}
+            {finishedSend.automatic ? 'Automatic ' : ''}{finishedSend.automatic
+              ? (finishedSend.kind === 'REMINDER' ? 'reminders' : 'invitations')
+              : (finishedSend.kind === 'REMINDER' ? 'Reminders' : 'Invitations')} {finishedSend.status === 'CANCELLED' ? 'stopped' : 'finished'}
           </p>
           <p className="text-xs text-slate-600">
             {exams.find(e => e.id === finishedSend.examId)?.title || 'Exam'}
@@ -4619,6 +4634,19 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               <div className="flex items-center gap-1 mt-2 text-xs text-slate-400 truncate" title={formatScheduleShort(exam.startTime, resolveExamTimezone(exam.timezone))}>
                 <Calendar size={12}/> {formatScheduleShort(exam.startTime, resolveExamTimezone(exam.timezone))}
               </div>
+              {(() => {
+                // The next automatic notification (exam editor), or that the exam must be published first.
+                const auto = autoNotificationBadge(exam);
+                if (!auto) return null;
+                return (
+                  <div
+                    className={`inline-flex items-center gap-1 mt-2 px-2 py-0.5 rounded-full text-[11px] font-medium max-w-full truncate ${auto.active ? 'bg-blue-50 text-blue-700 border border-blue-100' : 'bg-slate-100 text-slate-500 border border-slate-200'}`}
+                    title={auto.title}
+                  >
+                    <Clock size={11} className="shrink-0" aria-hidden="true" /> <span className="truncate">{auto.text}</span>
+                  </div>
+                );
+              })()}
             </div>
             <div className="bg-slate-50 px-3 py-2">
               <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3">
@@ -4651,7 +4679,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 >
                   {(emailSendingId === exam.id && sendingMode === 'notify') || activeSends[exam.id]?.kind === 'INVITE' ? <Loader2 size={12} className="animate-spin"/> : <Mail size={12} />}
                   {activeSends[exam.id]?.kind === 'INVITE'
-                    ? `Sending ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
+                    ? `${activeSends[exam.id].automatic ? 'Auto: sending' : 'Sending'} ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
                     : 'Notify'}
                 </button>
                 <button
@@ -4671,7 +4699,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 >
                   {activeSends[exam.id]?.kind === 'REMINDER' ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12} />}
                   {activeSends[exam.id]?.kind === 'REMINDER'
-                    ? `Sending ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
+                    ? `${activeSends[exam.id].automatic ? 'Auto: sending' : 'Sending'} ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
                     : 'Reminder'}
                 </button>
                 <button

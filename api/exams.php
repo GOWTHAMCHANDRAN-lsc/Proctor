@@ -4,6 +4,7 @@ declare(strict_types=1);
 require __DIR__ . '/_bootstrap.php';
 require_once __DIR__ . '/exam_mail_render.php';
 require_once __DIR__ . '/exam_attachments.php';
+require_once __DIR__ . '/notify_schedules.php';
 
 function ms_to_datetime(?int $ms): ?string {
     if ($ms === null) return null;
@@ -467,6 +468,8 @@ $method = $_SERVER['REQUEST_METHOD'];
 ensure_exam_batch_assignment_schema($pdo);
 ensure_exam_invitation_schema($pdo);
 ensure_exam_mail_template_schema($pdo);
+// Automatic notifications set in the exam editor (fired by scripts/notify_worker.php).
+ensure_exam_notification_schedule_schema($pdo);
 // Per-exam PROCTORED / UNPROCTORED mode plus the "show alerts" and "end on limit" switches.
 ensure_exam_proctoring_mode_columns($pdo);
 db_add_column_if_missing($pdo, 'exams', 'timezone', 'VARCHAR(64) NULL AFTER end_time');
@@ -685,6 +688,21 @@ if ($method === 'GET') {
         json_response(['attempts' => (object)$attempts]);
     }
 
+    // The automatic notifications of one exam with their current status (sent / skipped / waiting),
+    // re-read by the editor when it opens an exam so it shows what the worker did since the list loaded.
+    $schedulesExamId = isset($_GET['schedules']) ? trim((string)$_GET['schedules']) : '';
+    if ($schedulesExamId !== '') {
+        $sCompanyId = require_company_id();
+        $sExamStmt = $pdo->prepare('SELECT id FROM exams WHERE id = ? AND company_id = ? LIMIT 1');
+        $sExamStmt->execute([$schedulesExamId, $sCompanyId]);
+        $sExamRow = $sExamStmt->fetch();
+        $sExamStmt->closeCursor();
+        if (!$sExamRow) {
+            json_response(['error' => 'Exam not found.'], 404);
+        }
+        json_response(['autoNotifications' => array_map('notify_schedule_public', notify_schedules_fetch($pdo, $sCompanyId, $schedulesExamId))]);
+    }
+
     // Recipient lookup for exam invitations. Returns every assigned student WITH its OWN company id
     // and contact details. A super admin may assign cross-company batches, so the client cannot rely
     // on its (single-company) local student list — and each invitation token must carry the student's
@@ -832,6 +850,7 @@ if ($method === 'GET') {
     }
     $tplStmt->closeCursor();
     $mailAttachments = exam_attachments_for_company($pdo, $companyId);
+    $autoNotifications = notify_schedules_for_company($pdo, $companyId);
 
     $exams = [];
     foreach ($rows as $row) {
@@ -841,6 +860,8 @@ if ($method === 'GET') {
         $exam['mailTemplates'] = $mailTemplates[(string)$exam['id']] ?? new stdClass();
         // {name, size, mimeType, uploadedAt} of the document this exam's emails carry, or null.
         $exam['mailAttachment'] = $mailAttachments[(string)$exam['id']] ?? null;
+        // Automatic notification rows (exam editor), with their status: see api/notify_schedules.php.
+        $exam['autoNotifications'] = $autoNotifications[(string)$exam['id']] ?? [];
         $exams[] = $exam;
     }
 
@@ -1015,6 +1036,12 @@ if ($method === 'POST') {
             $stmt->execute([$id, $companyId]);
             if ($attachmentRow && $stmt->rowCount() > 0) {
                 exam_attachment_delete_file((string)$attachmentRow['stored_path']);
+            }
+            if ($stmt->rowCount() > 0) {
+                // No foreign key on this table (see ensure_exam_notification_schedule_schema()).
+                $schedDel = $pdo->prepare('DELETE FROM exam_notification_schedules WHERE exam_id = ? AND company_id = ?');
+                $schedDel->execute([$id, $companyId]);
+                $schedDel->closeCursor();
             }
             audit_log($pdo, [
                 'companyId' => $companyId,
@@ -1307,6 +1334,19 @@ if ($method === 'POST') {
         }
     }
 
+    // Automatic notifications (exam editor), saved with the exam: upsert by id, rows left out are
+    // deleted. Only when the payload carries the list, so an older cached editor, an import or any
+    // other caller that knows nothing about it leaves the stored rows alone. Validated up front
+    // (same reason as mailTemplates) against the times being saved now.
+    $autoPlan = null;
+    if (array_key_exists('autoNotifications', $exam) && $exam['autoNotifications'] !== null) {
+        $prepared = notify_schedules_prepare($pdo, $companyId, (string)$id, $exam['autoNotifications'], $startMs, $endMs);
+        if (!$prepared['ok']) {
+            json_response(['error' => $prepared['error']], 400);
+        }
+        $autoPlan = $prepared['plan'];
+    }
+
     try {
         $pdo->beginTransaction();
 
@@ -1554,6 +1594,10 @@ if ($method === 'POST') {
             save_exam_mail_template($pdo, (string)$id, $mailKind, $mailTemplate);
         }
 
+        if ($autoPlan !== null) {
+            notify_schedules_apply($pdo, $autoPlan, get_actor_id($payload));
+        }
+
         $pdo->commit();
     } catch (Throwable $e) {
         if ($pdo->inTransaction()) {
@@ -1579,6 +1623,9 @@ if ($method === 'POST') {
             'proctoringMode' => $proctoringMode,
             'bankQuestionCount' => count($bankOwnedIds),
             'mailTemplateKinds' => array_keys($mailTemplatesInput),
+            'autoNotifications' => $autoPlan !== null
+                ? ['added' => count($autoPlan['inserts']), 'kept' => count($autoPlan['updates']), 'removed' => count($autoPlan['deletes']), 'rescheduled' => $autoPlan['resetCount']]
+                : null,
         ]
     ]);
 
@@ -1587,6 +1634,8 @@ if ($method === 'POST') {
     $exam['mailTemplates'] = fetch_exam_mail_templates($pdo, (string)$id);
     // The attachment is uploaded on its own (exam_attachments.php); echo what is stored.
     $exam['mailAttachment'] = exam_attachment_meta($pdo, (string)$id);
+    // The automatic notification rows as stored (ids for new rows, statuses reset where changed).
+    $exam['autoNotifications'] = array_map('notify_schedule_public', notify_schedules_fetch($pdo, $companyId, (string)$id));
     $exam['assignedStudentIds'] = is_array($assignedIds) ? array_values(array_unique($assignedIds)) : [];
     $exam['assignedBatchIds'] = $assignedBatchIds;
     $exam['allowedDeviceTypes'] = $allowedDevices;
@@ -1631,7 +1680,8 @@ if ($method === 'POST') {
             }
         }
     }
-    json_response(['exam' => $exam]);
+    // Rows that had already been sent/skipped and were changed, so they will send again.
+    json_response(['exam' => $exam, 'autoNotificationsRescheduled' => $autoPlan !== null ? (int)$autoPlan['resetCount'] : 0]);
 }
 
 json_response(['error' => 'Method not allowed.'], 405);

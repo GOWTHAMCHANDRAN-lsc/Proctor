@@ -25,6 +25,7 @@ require_once __DIR__ . '/notify.php';           // smtp_open / smtp_deliver / ad
 require_once __DIR__ . '/whatsapp.php';
 require_once __DIR__ . '/exam_mail_render.php';
 require_once __DIR__ . '/exam_attachments.php';
+require_once __DIR__ . '/notify_schedules.php';  // automatic notifications (notify_schedule_run() below)
 
 const NOTIFY_JOB_KINDS = ['INVITE', 'REMINDER'];
 const NOTIFY_JOB_MAX_RECIPIENTS = 5000;
@@ -250,6 +251,8 @@ function notify_job_public(PDO $pdo, array $job): array {
         'unreachable' => (int)($c['unreachable'] ?? 0),
         'failures' => $failures,
         'note' => $job['note'] ?? null,
+        // Started by an automatic notification (exam editor schedule), not by an administrator.
+        'automatic' => (string)($job['created_by'] ?? '') === NOTIFY_SCHEDULE_ACTOR,
         'pausedUntil' => $toMs($job['paused_until'] ?? null),
         'createdAt' => $toMs($job['created_at'] ?? null),
         'finishedAt' => $toMs($job['finished_at'] ?? null),
@@ -521,6 +524,295 @@ function notify_worker_run(PDO $pdo, array $env, float $budget = 55.0): string {
         $release->closeCursor();
     }
     return "emails {$sentEmails}, whatsapp {$sentWhatsApp}";
+}
+
+// ---------------------------------------------------------------------------------------------
+// Automatic notifications (exam_notification_schedules, api/notify_schedules.php)
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * Who an automatic send goes to: the students assigned to the exam (directly or through an assigned
+ * batch) who have NOT started it (no exam_sessions row), split by whether they were ever sent their
+ * link. Tops exam_assignments up from the assigned batches first, additively, exactly as the console
+ * does before a manual send (GET exams.php?recipients=), so both reach the same roster.
+ * An exam with no assignment list is NOT treated as "every student of the company" here (the manual
+ * Notify button does that): automatic sends only ever go to assigned students.
+ */
+function notify_schedule_recipients(PDO $pdo, string $examId): array {
+    $batchIds = [];
+    try {
+        $b = $pdo->prepare('SELECT batch_id FROM exam_batch_assignments WHERE exam_id = ?');
+        $b->execute([$examId]);
+        $batchIds = array_map(static fn($r) => (int)$r['batch_id'], $b->fetchAll());
+        $b->closeCursor();
+    } catch (Throwable $e) {
+        $batchIds = []; // table not created yet = no batch assignments
+    }
+    if (count($batchIds) > 0) {
+        ensure_student_batches_schema($pdo);
+        $ph = implode(',', array_fill(0, count($batchIds), '?'));
+        $sync = $pdo->prepare("INSERT IGNORE INTO exam_assignments (exam_id, student_id)
+                               SELECT ?, student_id FROM student_batches WHERE batch_id IN ($ph)");
+        $sync->execute(array_merge([$examId], $batchIds));
+        $sync->closeCursor();
+    }
+    $assigned = db_scalar_int($pdo, 'SELECT COUNT(*) FROM exam_assignments ea JOIN students s ON s.id = ea.student_id WHERE ea.exam_id = ?', [$examId]);
+    $stmt = $pdo->prepare('SELECT ea.student_id, (ei.student_id IS NOT NULL) AS invited
+                             FROM exam_assignments ea
+                             JOIN students s ON s.id = ea.student_id
+                             LEFT JOIN exam_invitations ei ON ei.exam_id = ea.exam_id AND ei.student_id = ea.student_id
+                            WHERE ea.exam_id = ?
+                              AND NOT EXISTS (SELECT 1 FROM exam_sessions es WHERE es.exam_id = ea.exam_id AND es.student_id = ea.student_id)
+                            ORDER BY ea.student_id ASC');
+    $stmt->execute([$examId]);
+    $invited = [];
+    $notInvited = [];
+    foreach ($stmt->fetchAll() as $row) {
+        if ((int)$row['invited'] === 1) {
+            $invited[] = (string)$row['student_id'];
+        } else {
+            $notInvited[] = (string)$row['student_id'];
+        }
+    }
+    $stmt->closeCursor();
+    return ['assigned' => $assigned, 'invited' => $invited, 'notInvited' => $notInvited];
+}
+
+/**
+ * Fire the automatic notifications that are due. Called by scripts/notify_worker.php (cron, every
+ * minute) BEFORE it processes jobs, so a send created here starts going out in the same run.
+ *
+ * A row is due when it is enabled, SCHEDULED and its due time (start_time − offset for relative rows,
+ * computed now from the exam's CURRENT start time; send_at for exact-time rows) has come. Each row is
+ * claimed with a conditional UPDATE (SCHEDULED → FIRING, rowCount must be 1), so overlapping runs
+ * (cron + a worker started by a manual send) never fire it twice. Then:
+ *   - the exam has ended                              → SKIPPED
+ *   - the exam is not PUBLISHED                       → left SCHEDULED while it can still be useful
+ *                                                       (publishing it in time still sends); SKIPPED
+ *                                                       once it is "missed" (rule below)
+ *   - missed: looked at more than 30 minutes after its due time AND the exam has already started
+ *     (worker down, row saved late)                   → SKIPPED, nothing stale is sent. Late but the
+ *                                                       exam has not started yet → still sent: a
+ *                                                       reminder before the start is still useful.
+ *   - a send of the same kind is already running for this exam (manual or automatic)
+ *                                                     → back to SCHEDULED with a note; tried again
+ *                                                       next minute (until it would count as missed)
+ *   - nobody to send to / no usable channel           → SKIPPED with the reason
+ *   - otherwise one job per message kind (BOTH = invitations to the never-invited + reminders to the
+ *     invited) via notify_job_create(), created_by 'system:schedule' → SENT with job ids and counts.
+ * Every fire / skip is written to the audit log. Returns counts for the worker's log line.
+ */
+function notify_schedule_run(PDO $pdo, array $env): array {
+    ensure_notify_job_schema($pdo);
+    ensure_exam_notification_schedule_schema($pdo);
+    $summary = ['fired' => 0, 'skipped' => 0, 'waiting' => 0];
+
+    // Claimed by a run that then died before marking it (crash between claim and result). Jobs may or
+    // may not have been created, so it is not retried (that could send twice): it is reported.
+    $stuck = $pdo->prepare("UPDATE exam_notification_schedules
+                               SET status = 'SKIPPED', fired_at = NOW(), last_error = 'Interrupted while starting the send. Check the sends of this exam before sending again.'
+                             WHERE status = 'FIRING' AND updated_at < NOW() - INTERVAL 10 MINUTE");
+    $stuck->execute();
+    $stuck->closeCursor();
+
+    $due = '(CASE WHEN s.offset_minutes IS NOT NULL THEN DATE_SUB(e.start_time, INTERVAL s.offset_minutes MINUTE) ELSE s.send_at END)';
+    $grace = (int)NOTIFY_SCHEDULE_GRACE_SECONDS;
+    // Unpublished exams' rows are only picked up once they are to be skipped (ended or missed), so a
+    // draft exam's rows are not re-read every minute and never crowd out rows that can send.
+    $stmt = $pdo->query("SELECT s.id, s.company_id, s.exam_id, s.kind, s.offset_minutes, s.use_email, s.use_whatsapp,
+                                e.title, e.status AS exam_status,
+                                {$due} AS due_at,
+                                TIMESTAMPDIFF(SECOND, {$due}, NOW()) AS late_seconds,
+                                (e.start_time > NOW()) AS not_started,
+                                (e.end_time <= NOW()) AS ended
+                           FROM exam_notification_schedules s
+                           JOIN exams e ON e.id = s.exam_id AND e.company_id = s.company_id
+                          WHERE s.enabled = 1 AND s.status = 'SCHEDULED'
+                            AND {$due} IS NOT NULL AND {$due} <= NOW()
+                            AND (e.status = 'PUBLISHED' OR e.end_time <= NOW()
+                                 OR (e.start_time <= NOW() AND {$due} < NOW() - INTERVAL {$grace} SECOND))
+                          ORDER BY due_at ASC, s.id ASC
+                          LIMIT 100");
+    $rows = $stmt->fetchAll();
+    $stmt->closeCursor();
+    if (count($rows) === 0) {
+        return $summary;
+    }
+
+    $waCfg = whatsapp_config($env);
+    $smtpReady = trim((string)($env['SMTP_HOST'] ?? '')) !== '' && trim((string)($env['SMTP_FROM'] ?? '')) !== '';
+    $claim = $pdo->prepare("UPDATE exam_notification_schedules SET status = 'FIRING' WHERE id = ? AND status = 'SCHEDULED' AND enabled = 1");
+    $finish = $pdo->prepare("UPDATE exam_notification_schedules SET status = ?, fired_at = NOW(), due_at_fired = ?, result_json = ?, last_error = ?
+                              WHERE id = ? AND status = 'FIRING'");
+    $release = $pdo->prepare("UPDATE exam_notification_schedules SET status = 'SCHEDULED', last_error = ? WHERE id = ? AND status = 'FIRING'");
+    $kindLabel = ['NOTIFY' => 'Invitation', 'REMINDER' => 'Reminder', 'BOTH' => 'Invitation + reminder'];
+
+    foreach ($rows as $row) {
+        $id = (int)$row['id'];
+        $companyId = (int)$row['company_id'];
+        $examId = (string)$row['exam_id'];
+        $kind = (string)$row['kind'];
+        $dueAt = substr((string)$row['due_at'], 0, 19);
+        $claim->execute([$id]);
+        $claimed = $claim->rowCount() === 1;
+        $claim->closeCursor();
+        if (!$claimed) {
+            continue; // another run took it, or it was switched off / edited a moment ago
+        }
+        $what = ($kindLabel[$kind] ?? $kind) . ' (' . notify_schedule_describe(['offset_minutes' => $row['offset_minutes'], 'send_at' => $dueAt]) . ')';
+        $skip = static function (string $reason, array $meta = []) use ($pdo, $finish, $id, $companyId, $examId, $dueAt, $what, &$summary): void {
+            $finish->execute(['SKIPPED', $dueAt, json_encode(['jobs' => [], 'invited' => 0, 'reminded' => 0, 'total' => 0] + $meta), mb_substr($reason, 0, 500, 'UTF-8'), $id]);
+            $marked = $finish->rowCount() === 1;
+            $finish->closeCursor();
+            if (!$marked) {
+                return;
+            }
+            $summary['skipped']++;
+            audit_log($pdo, [
+                'companyId' => $companyId, 'actorRole' => 'SYSTEM', 'actorId' => NOTIFY_SCHEDULE_ACTOR,
+                'action' => 'NOTIFY_SCHEDULE_SKIP', 'targetType' => 'exam', 'targetId' => $examId,
+                'message' => "Automatic notification skipped: {$what}. {$reason}",
+                'metadata' => ['scheduleId' => $id, 'dueAt' => $dueAt],
+            ]);
+        };
+
+        try {
+            $late = (int)$row['late_seconds'];
+            $notStarted = (int)$row['not_started'] === 1;
+            if ((int)$row['ended'] === 1) {
+                $skip('The exam had already ended.');
+                continue;
+            }
+            if ((string)$row['exam_status'] !== 'PUBLISHED') {
+                if ($late <= $grace || $notStarted) {
+                    // Not selected in this state; only reachable if the exam was unpublished a moment ago.
+                    $release->execute(['The exam is not published, so nothing is sent yet.', $id]);
+                    $release->closeCursor();
+                    $summary['waiting']++;
+                    continue;
+                }
+                $skip('The exam was not published at the scheduled time.');
+                continue;
+            }
+            if ($late > $grace && !$notStarted) {
+                $skip('Missed: it was due ' . (int)round($late / 60) . ' minutes earlier and the exam had already started, so it was not sent late.');
+                continue;
+            }
+
+            $recipients = notify_schedule_recipients($pdo, $examId);
+            if ($recipients['assigned'] === 0) {
+                $skip('No students are assigned to this exam (automatic sends only go to assigned students).');
+                continue;
+            }
+            $parts = [];
+            if ($kind === 'NOTIFY') {
+                $parts['INVITE'] = array_merge($recipients['notInvited'], $recipients['invited']);
+            } elseif ($kind === 'REMINDER') {
+                $parts['REMINDER'] = array_merge($recipients['notInvited'], $recipients['invited']);
+            } else {
+                $parts['INVITE'] = $recipients['notInvited'];
+                $parts['REMINDER'] = $recipients['invited'];
+            }
+            $parts = array_filter($parts, static fn(array $ids) => count($ids) > 0);
+            if (count($parts) === 0) {
+                $skip('Nobody to send to: every assigned student has already started the exam.');
+                continue;
+            }
+
+            $useEmail = (int)$row['use_email'] === 1;
+            $useWhatsApp = (int)$row['use_whatsapp'] === 1;
+            $notes = [];
+            $plans = [];
+            foreach ($parts as $jobKind => $ids) {
+                $email = $useEmail && $smtpReady;
+                $whatsapp = $useWhatsApp && whatsapp_kind_ready($waCfg, $jobKind);
+                $noun = $jobKind === 'INVITE' ? 'invitations' : 'reminders';
+                if ($useEmail && !$smtpReady) {
+                    $notes[] = 'Email is not configured on the server (SMTP)' . ($whatsapp ? ', so only WhatsApp was used.' : '.');
+                }
+                if ($useWhatsApp && !$whatsapp) {
+                    $notes[] = "WhatsApp is not set up for {$noun}" . ($email ? ', so only email was used.' : '.');
+                }
+                if ($email || $whatsapp) {
+                    $plans[$jobKind] = ['ids' => $ids, 'channels' => ['email' => $email, 'whatsapp' => $whatsapp]];
+                }
+            }
+            $notes = array_values(array_unique($notes));
+            if (count($plans) === 0) {
+                $skip(implode(' ', $notes) ?: 'No channel can be used.');
+                continue;
+            }
+
+            // One send per exam and kind at a time (notify_job_create() refuses a second): wait for it.
+            $busyKinds = [];
+            foreach (array_keys($plans) as $jobKind) {
+                $active = db_scalar_int($pdo, "SELECT COUNT(*) FROM notification_jobs WHERE company_id = ? AND exam_id = ? AND kind = ? AND status IN ('QUEUED','RUNNING','PAUSED')",
+                    [$companyId, $examId, $jobKind]);
+                if ($active > 0) {
+                    $busyKinds[] = $jobKind === 'INVITE' ? 'invitations' : 'reminders';
+                }
+            }
+            if (count($busyKinds) > 0) {
+                $release->execute(['Waiting: ' . implode(' and ', $busyKinds) . ' for this exam are still being sent. Tries again every minute.', $id]);
+                $release->closeCursor();
+                $summary['waiting']++;
+                continue;
+            }
+
+            $jobs = [];
+            $errors = [];
+            foreach ($plans as $jobKind => $plan) {
+                try {
+                    $res = notify_job_create($pdo, $env, $companyId, $examId, $jobKind, $plan['ids'], $plan['channels'], null, null, NOTIFY_SCHEDULE_ACTOR);
+                } catch (Throwable $e) {
+                    error_log('[notify_schedule] job create failed: ' . $e->getMessage());
+                    $res = ['ok' => false, 'error' => 'The send could not be queued.'];
+                }
+                if (!empty($res['ok'])) {
+                    $jobs[] = ['kind' => $jobKind, 'jobId' => (int)$res['jobId'], 'total' => (int)$res['total'],
+                               'email' => $plan['channels']['email'], 'whatsapp' => $plan['channels']['whatsapp']];
+                } else {
+                    $errors[] = ($jobKind === 'INVITE' ? 'Invitations' : 'Reminders') . ': ' . (string)($res['error'] ?? 'not sent');
+                }
+            }
+            $messages = array_merge($errors, $notes);
+            if (count($jobs) === 0) {
+                $skip(implode(' ', $messages));
+                continue;
+            }
+            $invitedCount = array_sum(array_map(static fn($j) => $j['kind'] === 'INVITE' ? $j['total'] : 0, $jobs));
+            $remindedCount = array_sum(array_map(static fn($j) => $j['kind'] === 'REMINDER' ? $j['total'] : 0, $jobs));
+            $result = [
+                'jobs' => $jobs,
+                'jobIds' => array_map(static fn($j) => $j['jobId'], $jobs),
+                'invited' => $invitedCount,
+                'reminded' => $remindedCount,
+                'total' => $invitedCount + $remindedCount,
+                'notes' => $messages,
+            ];
+            $finish->execute(['SENT', $dueAt, json_encode($result), count($messages) > 0 ? mb_substr(implode(' ', $messages), 0, 500, 'UTF-8') : null, $id]);
+            $finish->closeCursor();
+            $summary['fired']++;
+            audit_log($pdo, [
+                'companyId' => $companyId, 'actorRole' => 'SYSTEM', 'actorId' => NOTIFY_SCHEDULE_ACTOR,
+                'action' => 'NOTIFY_SCHEDULE_FIRE', 'targetType' => 'exam', 'targetId' => $examId,
+                'message' => "Automatic notification sent: {$what} — "
+                    . implode(', ', array_filter([
+                        $invitedCount > 0 ? "{$invitedCount} invitation(s)" : null,
+                        $remindedCount > 0 ? "{$remindedCount} reminder(s)" : null,
+                    ])) . ' queued',
+                'metadata' => ['scheduleId' => $id, 'dueAt' => $dueAt, 'jobIds' => $result['jobIds'], 'notes' => $messages],
+            ]);
+        } catch (Throwable $e) {
+            // Never leave a claimed row in FIRING because of an unexpected error; never retry it either.
+            error_log('[notify_schedule] row ' . $id . ' failed: ' . $e->getMessage());
+            try {
+                $skip('Could not be sent because of a server error.');
+            } catch (Throwable $ignored) {
+            }
+        }
+    }
+    return $summary;
 }
 
 // =============================================================================================

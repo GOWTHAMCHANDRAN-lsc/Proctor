@@ -117,6 +117,9 @@ export interface Question {
 }
 
 export interface NotificationConfig {
+  // enabled + reminders are the old "24 hours / 1 hour before" switches. They were stored but never
+  // sent anything; the editor now shows them as (switched-off) automatic notifications instead and
+  // clears them on save. customSubject / customMessage still act as legacy invitation wording.
   enabled: boolean;
   reminders: {
     hours24: boolean;
@@ -124,6 +127,50 @@ export interface NotificationConfig {
   };
   customSubject: string;
   customMessage: string;
+}
+
+/**
+ * Automatic notification of one exam (exam editor → api/notify_schedules.php; fired every minute by
+ * scripts/notify_worker.php, which creates an ordinary background send — the same emails / WhatsApp
+ * messages as a manual one, labelled "Automatic").
+ *   NOTIFY   invitation with the student's link
+ *   REMINDER reminder without a link (the card's Reminder)
+ *   BOTH     invitation to assigned students never sent a link + reminder to those who were
+ * Recipients are always the assigned students who have not started the exam.
+ */
+export type AutoNotificationKind = 'NOTIFY' | 'REMINDER' | 'BOTH';
+export interface AutoNotificationResult {
+  jobs?: { kind: 'INVITE' | 'REMINDER'; jobId: number; total: number; email: boolean; whatsapp: boolean }[];
+  jobIds?: number[];
+  /** Students queued an invitation / a reminder. */
+  invited: number;
+  reminded: number;
+  total: number;
+  /** e.g. "WhatsApp is not set up for reminders, so only email was used." */
+  notes?: string[];
+}
+export interface AutoNotification {
+  /** Absent until the exam is saved. */
+  id?: number;
+  kind: AutoNotificationKind;
+  /** RELATIVE = offsetMinutes before the exam's start (moves with it); ABSOLUTE = sendAt (epoch ms). */
+  timing: 'RELATIVE' | 'ABSOLUTE';
+  offsetMinutes: number | null;
+  sendAt: number | null;
+  useEmail: boolean;
+  useWhatsApp: boolean;
+  enabled: boolean;
+  /** Server-computed: SCHEDULED (waiting) · FIRING (being started) · SENT · SKIPPED (why in lastError). */
+  status?: 'SCHEDULED' | 'FIRING' | 'SENT' | 'SKIPPED';
+  firedAt?: number | null;
+  /** Skip reason, a "waiting" note, or notes about a send that went out. */
+  lastError?: string | null;
+  result?: AutoNotificationResult | null;
+  /** Editor only (never stored): a stable React key, the unit the offset is typed in, and a row
+   *  converted from the old "24 hours / 1 hour before" reminder switches. */
+  key?: string;
+  offsetUnit?: 'minutes' | 'hours' | 'days';
+  legacy?: boolean;
 }
 
 export interface Exam {
@@ -202,6 +249,9 @@ export interface Exam {
   // through exam_attachments.php when the exam is saved). null / absent = none.
   mailAttachment?: ExamMailAttachment | null;
   notificationConfig?: NotificationConfig;
+  // Automatic notifications set in the exam editor and saved with the exam. Absent on a payload =
+  // the server leaves the stored rows alone.
+  autoNotifications?: AutoNotification[];
 }
 
 export type ProctoringMode = 'PROCTORED' | 'UNPROCTORED';
@@ -778,6 +828,8 @@ export interface NotifyJob {
   unreachable: number;
   failures: { name: string; email: string; channel: 'EMAIL' | 'WHATSAPP'; error: string }[];
   note: string | null;
+  /** Started by an automatic notification (exam editor schedule), not by an administrator. */
+  automatic?: boolean;
   pausedUntil: number | null;
   createdAt: number | null;
   finishedAt: number | null;

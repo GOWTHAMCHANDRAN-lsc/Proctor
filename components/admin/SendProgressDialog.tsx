@@ -196,7 +196,17 @@ export const SendProgressDialog: React.FC<SendProgressDialogProps> = ({ request,
       <div className="w-full max-w-lg rounded-2xl bg-white shadow-xl border border-slate-200 max-h-[90vh] flex flex-col">
         <div className="p-5 border-b border-slate-100 flex items-start justify-between gap-3">
           <div className="min-w-0">
-            <h3 id="send-progress-title" className="text-lg font-semibold text-slate-900">{kind === 'REMINDER' ? 'Send reminders' : 'Send invitations'}</h3>
+            <h3 id="send-progress-title" className="text-lg font-semibold text-slate-900 flex items-center gap-2 flex-wrap">
+              {job?.automatic
+                ? (kind === 'REMINDER' ? 'Reminders' : 'Invitations')
+                : (kind === 'REMINDER' ? 'Send reminders' : 'Send invitations')}
+              {job?.automatic && (
+                // Started by an automatic notification set in the exam editor, not by an administrator.
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-blue-50 border border-blue-100 text-[11px] font-semibold text-blue-700" title="Sent by an automatic notification set in the exam editor">
+                  <Clock size={11} aria-hidden="true" /> Automatic
+                </span>
+              )}
+            </h3>
             {title && <p className="text-sm text-slate-500 truncate">{title}</p>}
           </div>
           <button type="button" onClick={() => onClose(job)} aria-label="Close" className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-600"><X size={18} /></button>

@@ -1,11 +1,12 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Batch, Exam, ExamMailKind, Question, QuestionType, Student, NotificationTemplate, UserRole, CompanyDirectoryRecord } from '../../types';
-import { Plus, Trash2, Save, FileSpreadsheet, Upload, Download, CheckCircle, AlertCircle, Share2, Calendar, Clock, XCircle, FileWarning, Users, Search, Lock, Mail, Send, Loader2, Shuffle, Bell, ListOrdered, Eye, Copy, Monitor, Tablet, Smartphone, Pencil, Award, Library, Camera, Mic, Maximize, ShieldCheck, ShieldOff, Info, MessageCircle } from 'lucide-react';
+import { Plus, Trash2, Save, FileSpreadsheet, Upload, Download, CheckCircle, AlertCircle, Share2, Calendar, Clock, XCircle, FileWarning, Users, Search, Lock, Mail, Send, Loader2, Shuffle, Bell, ListOrdered, Eye, Copy, Monitor, Tablet, Smartphone, Pencil, Award, Library, Camera, Mic, Maximize, ShieldCheck, ShieldOff, Info, MessageCircle, BarChart3 } from 'lucide-react';
 import type { AutoNotification, DeviceType, NotificationConfig, NotifyJob, ProctoringMode, QuestionBank, QuestionBankDetail, WhatsAppStatus } from '../../types';
 import {
   AutoNotificationsEditor, autoNotificationBadge, autoNotificationProblems, autoNotificationsPayload, copyAutoNotifications, prepareAutoNotificationsForEdit,
 } from './AutoNotificationsEditor';
 import { SendProgressDialog } from './SendProgressDialog';
+import { EmailReportDialog } from './EmailReportDialog';
 import type { SendRequest } from './SendProgressDialog';
 import { ExamTake } from '../student/ExamTake';
 import { ApiError, apiGet, apiPost, getApiErrorMessage } from '../../services/api';
@@ -307,6 +308,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   // Sends run in the background (api/notify_jobs.php). sendDialog = the one being confirmed or
   // watched; activeSends = those still running for this company, by exam (shown on the cards).
   const [sendDialog, setSendDialog] = useState<{ request?: SendRequest; autoStart?: boolean; jobId?: number; examTitle: string } | null>(null);
+  // Exam card → Delivery report (EmailReportDialog): who was emailed, opened, clicked, started, finished.
+  const [reportExam, setReportExam] = useState<{ id: string; title: string } | null>(null);
   const [activeSends, setActiveSends] = useState<Record<string, NotifyJob>>({});
   // In-app message for the send flow (replaces alert()).
   const [sendNotice, setSendNotice] = useState<string | null>(null);
@@ -4334,6 +4337,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   return (
     <div className="space-y-6">
       {renderMailComposer()}
+      {reportExam && (
+        <EmailReportDialog examId={reportExam.id} examTitle={reportExam.title} onClose={() => setReportExam(null)} />
+      )}
       {sendDialog && (
         <SendProgressDialog
           key={sendDialog.jobId ?? `new-${sendDialog.request?.examId}-${sendDialog.request?.kind}`}
@@ -4711,6 +4717,16 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                   className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white disabled:opacity-50 shadow-xs"
                 >
                   {exportingLinksId === exam.id ? <Loader2 size={12} className="animate-spin" /> : <Share2 size={12} />} Links
+                </button>
+                <button
+                  onClick={e => {
+                    e.stopPropagation();
+                    setReportExam({ id: exam.id, title: exam.title });
+                  }}
+                  title="Who was emailed, opened the email (approximate), opened their exam link, started and finished"
+                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white shadow-xs"
+                >
+                  <BarChart3 size={12} /> Delivery report
                 </button>
               </div>
             </div>

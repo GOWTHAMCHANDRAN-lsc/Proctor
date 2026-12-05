@@ -26,6 +26,7 @@ require_once __DIR__ . '/whatsapp.php';
 require_once __DIR__ . '/exam_mail_render.php';
 require_once __DIR__ . '/exam_attachments.php';
 require_once __DIR__ . '/notify_schedules.php';  // automatic notifications (notify_schedule_run() below)
+require_once __DIR__ . '/email_tracking.php';    // open pixel + email_messages, delivery report
 
 const NOTIFY_JOB_KINDS = ['INVITE', 'REMINDER'];
 const NOTIFY_JOB_MAX_RECIPIENTS = 5000;
@@ -431,10 +432,14 @@ function notify_worker_run(PDO $pdo, array $env, float $budget = 55.0): string {
                         if ($emailBlock === null && is_resource($smtpFp) && $mailExam !== null && $mailAttachment['error'] === null && filter_var($email, FILTER_VALIDATE_EMAIL) !== false) {
                             $link = $kind === 'INVITE' ? exam_access_link($pdo, $origin, $examId, $studentId, $studentCompany) : '';
                             $rendered = exam_mail_render($mailExam, $fullName, $link, $kind);
+                            // Open-tracking pixel in the HTML part only; the plain part and the
+                            // delivery log keep the untracked HTML (an admin viewing the log must not
+                            // register as an "open"). Never throws: worst case the email is untracked.
+                            $tracked = email_track_prepare($rendered['html']);
                             $send = smtp_deliver($smtpFp, $from, [
                                 'to' => $email,
                                 'subject' => $rendered['subject'],
-                                'body' => $rendered['html'],
+                                'body' => $tracked['html'],
                                 'plain' => html_to_plain($rendered['html']),
                                 'attachments' => $mailAttachment['attachments'],
                             ]);
@@ -447,6 +452,11 @@ function notify_worker_run(PDO $pdo, array $env, float $budget = 55.0): string {
                                 }
                                 add_delivery_log($pdo, $studentCompany, 'EMAIL', $email, $rendered['subject'], $rendered['html'], 'SENT', null);
                                 $setEmail->execute(['SENT', null, $attempts, $itemId]);
+                                email_track_record($pdo, [
+                                    'token' => $tracked['token'], 'companyId' => $jobCompany, 'examId' => $examId,
+                                    'studentId' => $studentId, 'email' => $email, 'kind' => $kind,
+                                    'jobId' => $jobId, 'jobItemId' => $itemId,
+                                ]);
                                 $reached = true;
                                 $sentEmails++;
                                 $emailsThisHour++;
@@ -828,6 +838,15 @@ $method = $_SERVER['REQUEST_METHOD'] ?? 'GET';
 if ($method === 'GET') {
     require_role(['SUPER_ADMIN', 'ADMIN']);
     $companyId = require_company_id();
+    // Delivery & engagement report for one exam (exam card → Delivery report).
+    if (isset($_GET['report'])) {
+        $report = email_report_build($pdo, $companyId, trim((string)$_GET['report']));
+        if ($report === null) {
+            json_response(['error' => 'Exam not found.'], 404);
+        }
+        header('Cache-Control: no-store');
+        json_response(['report' => $report]);
+    }
     if (isset($_GET['id'])) {
         $job = notify_job_fetch($pdo, (int)$_GET['id']);
         if (!$job || (int)$job['company_id'] !== $companyId) {

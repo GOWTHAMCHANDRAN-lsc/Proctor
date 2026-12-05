@@ -329,6 +329,7 @@ HTML;
         // have SMTP configured.
         add_delivery_log($pdo, $companyId, 'EMAIL', $email, $subject, $body, 'SKIPPED', 'SMTP not configured');
     } else {
+        $tracked = email_track_prepare($body);
         $result = smtp_send(
             $smtpHost,
             $smtpPort,
@@ -336,7 +337,9 @@ HTML;
             $env['SMTP_PASS'] ?? '',
             $smtpFrom,
             [
-                'to' => $email, 'subject' => $subject, 'body' => $body, 'fromName' => $companyName . ' ProctorGuard',
+                // Open-tracking pixel in the HTML part only (api/email_tracking.php); the plain part
+                // and the delivery log use the untracked HTML.
+                'to' => $email, 'subject' => $subject, 'body' => $tracked['html'], 'plain' => html_to_plain($body), 'fromName' => $companyName . ' ProctorGuard',
                 // The exam's own document, when one is attached to its emails (best effort here: an
                 // automated invitation still goes out if the file cannot be read; it is logged).
                 'attachments' => exam_attachment_for_mail($pdo, (string)$exam['id'])['attachments'],
@@ -355,6 +358,8 @@ HTML;
             // the event in FAILED (see process_integration_event) so the retry sweep re-sends it.
             throw new RuntimeException((string)($result['error'] ?? 'Send failed'));
         }
+        email_track_record($pdo, ['token' => $tracked['token'], 'companyId' => (int)($exam['company_id'] ?? $companyId), 'examId' => (string)$exam['id'],
+            'studentId' => $studentId, 'email' => $email, 'kind' => 'INVITE']);
     }
 
     $inv = $pdo->prepare('INSERT IGNORE INTO exam_invitations (exam_id, student_id) VALUES (?, ?)');

@@ -1299,10 +1299,12 @@ function er_send_invitations(PDO $pdo, array $env, string $examId, string $after
 
                 $emailOk = false;
                 if ($useEmail && $emailValid) {
+                    // Open-tracking pixel in the HTML part only (api/email_tracking.php).
+                    $tracked = email_track_prepare($html);
                     $send = smtp_deliver($fp, $cfg['from'], [
                         'to' => $email,
                         'subject' => $subject,
-                        'body' => $html,
+                        'body' => $tracked['html'],
                         'plain' => er_html_to_plain($html),
                         'fromName' => $companyNames[$studentCompany] . ' ProctorGuard',
                         'attachments' => $mailAttachments,
@@ -1323,6 +1325,10 @@ function er_send_invitations(PDO $pdo, array $env, string $examId, string $after
                     }
                     add_delivery_log($pdo, $studentCompany, 'EMAIL', $email, $subject, $html, $send['ok'] ? 'SENT' : 'FAILED', $send['ok'] ? null : (string)($send['error'] ?? 'Send failed'));
                     $emailOk = (bool)$send['ok'];
+                    if ($emailOk) {
+                        email_track_record($pdo, ['token' => $tracked['token'], 'companyId' => (int)$exam['company_id'], 'examId' => $examId,
+                            'studentId' => $studentId, 'email' => $email, 'kind' => 'INVITE']);
+                    }
                 }
                 // WhatsApp (same link) for students with a mobile number. Best-effort: logged in
                 // delivery_logs and counted, never fails this run.

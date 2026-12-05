@@ -837,6 +837,51 @@ export interface NotifyJob {
   emailEtaSeconds: number;
 }
 
+/** One student's line in an exam's delivery report (GET notify_jobs.php?report=<examId>). */
+export interface EmailReportRow {
+  studentId: string;
+  name: string;
+  email: string;
+  registrationId: string;
+  /** On the exam's assignment list (others appear because they were sent something or started it). */
+  assigned: boolean;
+  /** SENT (at least once) · FAILED · PENDING · NO_EMAIL · STOPPED · null = never emailed. */
+  emailStatus: 'SENT' | 'FAILED' | 'PENDING' | 'NO_EMAIL' | 'STOPPED' | null;
+  /** Why the latest attempt failed (also set when an earlier email did go out). */
+  emailError: string | null;
+  lastAttemptFailed: boolean;
+  /** Last successful send (ms). */
+  emailedAt: number | null;
+  emailCount: number;
+  /** At least one email carried the open pixel (sends before open tracking existed did not). */
+  tracked: boolean;
+  /** First / last time the pixel loaded — approximate (image proxies pre-load, clients block images). */
+  openedAt: number | null;
+  lastOpenedAt: number | null;
+  openCount: number;
+  /** Times the student's exam link was opened (email or WhatsApp) — the reliable signal. */
+  clickCount: number;
+  lastClickedAt: number | null;
+  startedAt: number | null;
+  /** Submitted attempt (ms), null when not completed. */
+  finishedAt: number | null;
+  /** COMPLETED · IN_PROGRESS · TERMINATED … of the latest attempt; null = never started. */
+  sessionStatus: string | null;
+  /** SENT · FAILED · PENDING · NO_MOBILE · STOPPED · null = WhatsApp not used. */
+  waStatus: string | null;
+  waError: string | null;
+}
+
+export interface EmailReport {
+  examId: string;
+  examTitle: string;
+  timezone: string | null;
+  generatedAt: number;
+  /** More rows than the server returns (20 000). */
+  truncated: boolean;
+  rows: EmailReportRow[];
+}
+
 /** One version of a WhatsApp message text made in Settings → WhatsApp (api/whatsapp_templates.php). */
 export interface WhatsAppTemplateVersion {
   id: number;

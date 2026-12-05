@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/_bootstrap.php';
+require_once __DIR__ . '/email_tracking.php';
 
 function smtp_read_response($fp): array {
     $lines = [];
@@ -400,6 +401,49 @@ function smtp_send(
     return $result;
 }
 
+/**
+ * Open tracking for a notify.php message that names its exam ({examId, studentId?, kind?}): returns
+ * the email_messages fields, or null when the message names no exam or the exam is not this
+ * company's (then it is sent untracked, exactly as before). The student is the one given (if they
+ * belong to this company or are on the exam's list), else looked up by address among the exam's
+ * assigned students. Never throws.
+ */
+function notify_track_target(PDO $pdo, int $companyId, array $msg, string $to, array &$examCache): ?array {
+    $examId = isset($msg['examId']) && is_scalar($msg['examId']) ? trim((string)$msg['examId']) : '';
+    if ($examId === '') {
+        return null;
+    }
+    try {
+        if (!array_key_exists($examId, $examCache)) {
+            $examCache[$examId] = db_scalar_int($pdo, 'SELECT COUNT(*) FROM exams WHERE id = ? AND company_id = ?', [$examId, $companyId]) > 0;
+        }
+        if (!$examCache[$examId]) {
+            return null;
+        }
+        $studentId = null;
+        $given = isset($msg['studentId']) && is_scalar($msg['studentId']) ? trim((string)$msg['studentId']) : '';
+        if ($given !== '') {
+            $ok = db_scalar_int($pdo, 'SELECT COUNT(*) FROM students s WHERE s.id = ? AND (s.company_id = ? OR EXISTS (SELECT 1 FROM exam_assignments ea WHERE ea.exam_id = ? AND ea.student_id = s.id))',
+                [$given, $companyId, $examId]);
+            $studentId = $ok > 0 ? $given : null;
+        }
+        if ($studentId === null) {
+            $find = $pdo->prepare('SELECT s.id FROM exam_assignments ea JOIN students s ON s.id = ea.student_id WHERE ea.exam_id = ? AND LOWER(TRIM(s.email)) = ? LIMIT 1');
+            $find->execute([$examId, $to]);
+            $found = $find->fetchColumn();
+            $find->closeCursor();
+            $studentId = $found !== false ? (string)$found : null;
+        }
+        $kind = strtoupper(trim((string)($msg['kind'] ?? '')));
+        return [
+            'companyId' => $companyId, 'examId' => $examId, 'studentId' => $studentId, 'email' => $to,
+            'kind' => in_array($kind, ['INVITE', 'REMINDER'], true) ? $kind : 'OTHER',
+        ];
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
 $isIncluded = ( basename($_SERVER['SCRIPT_FILENAME'] ?? '') !== 'notify.php' );
 
 if (!$isIncluded && $_SERVER['REQUEST_METHOD'] !== 'POST') {
@@ -470,6 +514,7 @@ if (!$isIncluded) {
 
     $smtpFp = null;
     $smtpOpenError = null;
+    $trackExamCache = [];
     $ensureSmtp = function () use (&$smtpFp, &$smtpOpenError, $host, $port, $user, $pass, $secureMode, $smtpTimeout, $allowSelfSigned) {
         if (is_resource($smtpFp)) {
             return $smtpFp;
@@ -551,6 +596,15 @@ if (!$isIncluded) {
             }
         }
 
+        // Exam emails that say which exam they are for get the open pixel (HTML part only).
+        $track = notify_track_target($pdo, $companyId, $msg, $to, $trackExamCache);
+        $sendBody = $normalizedBody;
+        if ($track !== null) {
+            $prepared = email_track_prepare($normalizedBody);
+            $sendBody = $prepared['html'];
+            $track['token'] = $prepared['token'];
+        }
+
         $fp = $ensureSmtp();
         if ($fp === null) {
             $result = ['ok' => false, 'error' => $smtpOpenError ?? 'SMTP connection failed.'];
@@ -558,7 +612,7 @@ if (!$isIncluded) {
             $result = smtp_deliver($fp, $from, [
                 'to' => $to,
                 'subject' => $subject,
-                'body' => $normalizedBody,
+                'body' => $sendBody,
                 'plain' => html_to_plain($normalizedBody),
                 'attachments' => $attachments,
             ]);
@@ -584,6 +638,9 @@ if (!$isIncluded) {
             $sent++;
             $status = 'SENT';
             $error = null;
+            if ($track !== null) {
+                email_track_record($pdo, $track);
+            }
         } else {
             $status = 'FAILED';
             $error = $result['error'] ?? 'Send failed.';

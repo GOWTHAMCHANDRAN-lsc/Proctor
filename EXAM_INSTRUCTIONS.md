@@ -30,7 +30,7 @@ ProctorGuard is an AI-assisted online proctoring system. It uses your camera, mi
 3. **Grant permissions** when the browser asks:
    - **Camera** — to confirm you are present. **Required** — the exam will not start without it.
    - **Microphone** — to detect background voices. **Required** — the exam will not start without it.
-   - **Screen share** — you must choose **"Entire Screen"** in the picker (not a Window or a Chrome Tab). **Required** — if you pick anything other than your entire screen, the system will reject it and ask you to re-share correctly. This is recorded for review.
+   - **Screen share** — select **'Entire screen'**, click your screen, then click **Share** (the picker normally opens on 'Entire screen' already; not a Window or a Chrome Tab). **Required** — if you pick anything other than your entire screen, you are simply asked to share again; this is not counted as a violation.
    - **Location** — used only to confirm you haven't moved somewhere else mid-exam. This is **optional**: if you deny it, you can still start and complete the exam normally.
    > The exam will **not start** until Camera, Microphone, and Screen Share (entire screen) are granted. Location is the only permission that will never block you from starting.
 4. **Identity enrollment (face capture):**
@@ -53,13 +53,13 @@ The system continuously watches for the following. Brief, momentary events are i
 | Violation | What triggers it | When it fires |
 |---|---|---|
 | **NO_FACE** | Your face is not visible to the camera | After **~10 seconds** of no face |
-| **MULTIPLE_FACES** | More than one person in the camera view | After **~2.5 seconds** of a second person |
-| **GAZE_AWAY** | Head turned far away from the screen | After **~9 seconds** of a hard, sustained turn |
-| **PHONE_DETECTED** | A mobile phone appears in view | On a confident, repeated detection |
+| **MULTIPLE_FACES** | More than one person in the camera view | After **~3 seconds** (several camera readings) of a second person |
+| **GAZE_AWAY** | Head turned far away from the screen | After **~9 seconds** (never less than 5) of a hard, continuous turn clearly off the screen — reading anywhere on your screen is fine |
+| **PHONE_DETECTED** | A mobile phone appears in view | When seen in several camera readings over a few seconds (never a single frame) |
 | **ANOMALY_OBJECT** | A book, notes, second laptop, or extra screen in view | On a confident, repeated detection |
 | **AUDIO_DETECTED** | Sustained talking / background conversation | After a short calibration + several seconds of speech |
-| **TAB_SWITCH** | Switching tabs, minimising, or leaving the exam window | Immediately |
-| **FULLSCREEN_EXIT** | Leaving fullscreen mode | Immediately |
+| **TAB_SWITCH** | Switching tabs, minimising, or leaving the exam window | When the exam tab is hidden for over 1.5 seconds, or focus stays on another window/app for over 5 seconds. Clicking the browser's screen-sharing bar (e.g. its **Hide** button) is **not** a violation. |
+| **FULLSCREEN_EXIT** | Leaving fullscreen mode | If you don't return to fullscreen within 5 seconds |
 | **COPY_PASTE** | Copy, cut, paste, print, save, or screenshot attempts | Immediately (the action is also blocked) |
 | **IDENTITY_CHANGE** | The person on camera no longer matches your enrolled face | On a sustained mismatch |
 | **LOCATION_CHANGE** | Significant change in your physical location during the exam | On a confirmed movement |
@@ -67,7 +67,7 @@ The system continuously watches for the following. Brief, momentary events are i
 > **Severity:** Violations are graded **High / Medium / Low**. A brief look away (Low) is treated very differently from a phone or a second person (High). Proctors review the context — not every flag means cheating.
 
 ### Violation limits & termination
-Some exams set a **maximum number of violations** for certain categories (for example, tab switches or copy/paste). If you reach that limit, the exam may be **automatically terminated**. You will see a clear on-screen warning before this happens where possible.
+Some exams set a **maximum number of violations** for certain categories (for example, tab switches or copy/paste). If you reach that limit, the exam may be **automatically terminated**. Before that, every counted incident shows a **"Warning N of M"** message telling you how many more will end the exam — you always get at least one warning first. One continuous problem (for example, looking away for a while) counts **once**, not once per second. Camera, microphone or network problems, and stopping the screen share, are **never** counted — the exam pauses and asks you to fix or re-share instead.
 
 ---
 
@@ -101,7 +101,7 @@ Some exams set a **maximum number of violations** for certain categories (for ex
 | Problem | What to do |
 |---|---|
 | Camera/mic permission denied | Click the camera icon in the browser address bar → **Allow**, then retry. |
-| "Wrong Screen Shared" appears | You picked a Window or Chrome Tab in the share dialog. Click **Try Again**, choose the **"Entire Screen"** tab in the picker, select your monitor, then **Share**. |
+| "Wrong Screen Shared" appears | You picked a Window or Chrome Tab in the share dialog. Click **Try Again**, select **'Entire screen'**, click your screen, then click **Share**. |
 | "Permissions Required" keeps showing | Make sure you shared your **entire screen**, not just a window/tab. |
 | Location permission denied | No action needed — location is optional and does not block your exam. |
 | I'm on the same Wi-Fi/network as other candidates | This is fine. Attending from the same public IP address as other candidates (shared lab, office, or campus network) is **not** treated as a violation. |

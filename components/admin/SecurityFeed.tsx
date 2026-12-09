@@ -3,6 +3,8 @@ import { AlertOctagon, Radio, Search, Users, ShieldAlert, TrendingUp, User } fro
 import { apiGet, apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, formatEpisodeDuration } from '../../services/violationEpisodes';
+import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
+import { EvidenceLightbox, EvidenceThumb, useEvidenceImages, type EvidenceDetails } from './EvidenceViewer';
 import { AccessRequestRecord, Exam, Student } from '../../types';
 
 type ViolationFeedItem = {
@@ -15,6 +17,7 @@ type ViolationFeedItem = {
   confidence?: number | null;
   timestamp: number;
   snapshot?: string | null;
+  hasSnapshot?: boolean;
   description?: string;
   metadata?: Record<string, any> | null;
   review?: {
@@ -26,13 +29,24 @@ type ViolationFeedItem = {
 };
 
 /** One real incident. `episodeCount` is how many raw detector events it produced. */
-type IncidentItem = ViolationFeedItem & { episodeCount: number; episodeMs: number };
+type IncidentItem = ViolationFeedItem & {
+  episodeCount: number;
+  episodeMs: number;
+  /** Plain-words name of the incident. */
+  label: string;
+  /** Wording of the incident's last entry when it differs (e.g. "Returned to the exam after 47 s."). */
+  endDescription: string | null;
+  /** Row id holding the incident's evidence image (loaded on demand). */
+  evidenceId: string | null;
+  counted: boolean | null;
+  countingText: string;
+};
 
 export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({ exams, students }) => {
   const [alerts, setAlerts] = useState<ViolationFeedItem[]>([]);
   const [accessRequests, setAccessRequests] = useState<AccessRequestRecord[]>([]);
   const [requestBusyId, setRequestBusyId] = useState<number | null>(null);
-  const [snapshotView, setSnapshotView] = useState<string | null>(null);
+  const [evidenceView, setEvidenceView] = useState<EvidenceDetails | null>(null);
   const [search, setSearch] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
@@ -41,7 +55,9 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
 
   const loadAlerts = async () => {
     try {
-      const data = await apiGet<{ violations: ViolationFeedItem[] }>('violations.php?limit=150');
+      // No images in the poll: combined camera + screen evidence is ~100-250 KB per event, so only
+      // the incidents on screen fetch theirs (useEvidenceImages).
+      const data = await apiGet<{ violations: ViolationFeedItem[] }>('violations.php?limit=400&noSnapshots=1');
       if (mountedRef.current && data?.violations) {
         setAlerts(data.violations);
       }
@@ -86,26 +102,32 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
     };
   }, []);
 
-  // Escape closes the snapshot viewer.
-  useEffect(() => {
-    if (!snapshotView) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setSnapshotView(null); };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [snapshotView]);
-
   // The feed reports INCIDENTS, not raw detector pings. A candidate whose webcam feeds a placeholder
   // image for 19 minutes generates 100+ NO_FACE rows; listing each one buried the events that
   // actually matter (a phone, a second face) and made every count meaningless. Every stat and list
   // below is therefore built from grouped incidents, not raw alerts.
   const incidents = useMemo<IncidentItem[]>(
-    () => groupViolationEpisodes(alerts).map(ep => ({
-      ...ep.first,
-      description: ep.description || ep.first.description,
-      snapshot: ep.snapshot ?? ep.first.snapshot,
-      episodeCount: ep.count,
-      episodeMs: ep.durationMs,
-    })),
+    () => groupViolationEpisodes(
+      // The image travels as a row reference; the first row of an incident that has one wins.
+      alerts.map(a => ({ ...a, snapshot: a.snapshot ? a.snapshot : (a.hasSnapshot ? `id:${a.id}` : null) })),
+    ).map(ep => {
+      const ref = ep.snapshot ?? null;
+      const firstText = ep.first.description || '';
+      const lastText = ep.last.description || '';
+      return {
+        ...ep.first,
+        // Start with what happened; the closing entry ("returned after …") is shown separately.
+        description: firstText || ep.description,
+        endDescription: lastText && lastText !== firstText ? lastText : null,
+        snapshot: null,
+        evidenceId: typeof ref === 'string' && ref.startsWith('id:') ? ref.slice(3) : null,
+        episodeCount: ep.count,
+        episodeMs: ep.durationMs,
+        label: violationDisplayLabel(ep.type, ep.first.metadata),
+        counted: ep.counted,
+        countingText: countingLabel(ep.counted, ep.warning, ep.reviewReason),
+      };
+    }),
     [alerts],
   );
 
@@ -161,7 +183,8 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       entry.total += 1;
       entry.lastSeen = entry.lastSeen ? Math.max(entry.lastSeen, a.timestamp) : a.timestamp;
       if (now - a.timestamp < 24 * 60 * 60 * 1000) entry.recent24h += 1;
-      if (severeTypes.has(a.type)) entry.severeCount += 1;
+      // Device problems and review-only readings are evidence, not severe conduct.
+      if (severeTypes.has(a.type) && a.counted !== false) entry.severeCount += 1;
       entry.types.set(a.type, (entry.types.get(a.type) || 0) + 1);
       entry.exams.add(a.examId);
     });
@@ -225,6 +248,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       const exam = exams.find(e => e.id === a.examId);
       return (
         a.type.toLowerCase().includes(term) ||
+        a.label.toLowerCase().includes(term) ||
         (student?.fullName || '').toLowerCase().includes(term) ||
         (exam?.title || '').toLowerCase().includes(term) ||
         a.examId.toLowerCase().includes(term) ||
@@ -236,6 +260,8 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
   // Every long list on this screen pages independently — the feed and the risk panels each grow
   // without bound on a busy exam day.
   const feedPaging = usePagination(filtered, `${search}|${selectedStudentId}|${selectedExamId}`);
+  // Evidence images for the incidents on the current page only.
+  const evidenceImages = useEvidenceImages(feedPaging.pageItems.map(a => a.evidenceId).filter((id): id is string => !!id));
   const studentPaging = usePagination(studentStats, search, 10);
   const examPaging = usePagination(examStats, search, 9);
   const requestPaging = usePagination(requestsSorted, '', 10);
@@ -375,7 +401,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
             )}
             {analysis.topTypes.map(([type, count]) => (
               <span key={type} className="text-[11px] px-2 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
-                {type.replace('_', ' ')} - {count}
+                {violationDisplayLabel(type)} - {count}
               </span>
             ))}
           </div>
@@ -588,27 +614,30 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
               const student = students.find(s => s.id === alert.studentId);
               const exam = exams.find(e => e.id === alert.examId);
               const status = alert.review?.decision || 'PENDING';
+              const image = alert.evidenceId ? evidenceImages[alert.evidenceId] : null;
+              const candidate = student ? `${student.fullName} (${student.registrationId})` : alert.studentId;
+              const sustained = alert.episodeMs >= 1000;
               return (
-                <div key={alert.id} className="flex items-start gap-3 p-3 rounded-lg border border-rose-100 bg-rose-50/30">
+                <div key={alert.id} className={`flex items-start gap-3 p-3 rounded-lg border ${alert.counted === false ? 'border-slate-200 bg-slate-50/60' : 'border-rose-100 bg-rose-50/30'}`}>
                   <div className="mt-1">
-                    <AlertOctagon size={16} className="text-rose-600" />
+                    <AlertOctagon size={16} className={alert.counted === false ? 'text-slate-400' : 'text-rose-600'} />
                   </div>
-                  <div className="flex-1">
+                  <div className="flex-1 min-w-0">
                     <div className="flex justify-between items-start gap-2">
                       <span className="text-sm font-bold text-slate-900">
-                        {alert.type.replace('_', ' ')}
-                        {alert.episodeCount > 1 && alert.episodeMs >= 1000 && (
+                        {alert.label}
+                        {sustained && (
                           <span className="ml-2 text-[10px] font-semibold px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 align-middle">
-                            continuous · {formatEpisodeDuration(alert.episodeMs)} · {alert.episodeCount}×
+                            lasted {formatEpisodeDuration(alert.episodeMs)}{alert.episodeCount > 1 ? ` · ${alert.episodeCount} detections` : ''}
                           </span>
                         )}
                       </span>
                       <span className="text-xs text-slate-400 shrink-0">{new Date(alert.timestamp).toLocaleString()}</span>
                     </div>
                     <p className="text-xs text-slate-600 mt-1">
-                      <span className="font-medium text-slate-800">{student?.fullName || alert.studentId}</span> in {exam?.title || alert.examId}
+                      <span className="font-medium text-slate-800">{candidate}</span> in {exam?.title || alert.examId}
                     </p>
-                    <div className="mt-1">
+                    <div className="mt-1 flex flex-wrap items-center gap-1.5">
                       <span className={`text-[10px] px-2 py-0.5 rounded-full border ${
                         status === 'PENDING'
                           ? 'bg-amber-100 text-amber-700 border-amber-200'
@@ -620,8 +649,13 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                       }`}>
                         {status}
                       </span>
+                      {alert.countingText && (
+                        <span className={`text-[10px] px-2 py-0.5 rounded-full border ${alert.counted ? 'bg-rose-100 text-rose-700 border-rose-200' : 'bg-white text-slate-500 border-slate-200'}`}>
+                          {alert.countingText}
+                        </span>
+                      )}
                       {(alert.category || (alert.confidence !== null && alert.confidence !== undefined)) && (
-                        <span className="ml-2 text-[10px] px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500">
+                        <span className="text-[10px] px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500">
                           {alert.category || 'event'}{alert.confidence !== null && alert.confidence !== undefined ? ` · ${Math.round(alert.confidence * 100)}%` : ''}
                         </span>
                       )}
@@ -629,13 +663,28 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                     {alert.description && (
                       <p className="text-[11px] text-slate-500 mt-1">{alert.description}</p>
                     )}
-                    {alert.snapshot && (
-                      <button
-                        onClick={() => setSnapshotView(alert.snapshot || null)}
-                        className="mt-2 text-[10px] font-semibold text-blue-600 hover:underline"
-                      >
-                        View Photo
-                      </button>
+                    {alert.endDescription && (
+                      <p className="text-[11px] text-slate-500">{alert.endDescription}</p>
+                    )}
+                    {alert.evidenceId && (
+                      <EvidenceThumb
+                        src={image}
+                        loading={image === undefined}
+                        alt={`Evidence: ${alert.label}`}
+                        className="mt-2 w-full max-w-[460px]"
+                        onOpen={() => image && setEvidenceView({
+                          src: image,
+                          title: alert.label,
+                          at: alert.timestamp,
+                          durationMs: alert.episodeMs,
+                          count: alert.episodeCount,
+                          candidate,
+                          exam: exam?.title || alert.examId,
+                          description: [alert.description, alert.endDescription].filter(Boolean).join(' '),
+                          counting: alert.countingText,
+                          severity: typeof alert.metadata?.severity === 'string' ? alert.metadata.severity : undefined,
+                        })}
+                      />
                     )}
                   </div>
                 </div>
@@ -653,31 +702,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
         </div>
       </div>
 
-      {snapshotView && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/50 flex items-center justify-center p-4" onClick={() => setSnapshotView(null)}>
-          <div
-            className="bg-white rounded-xl shadow-2xl max-w-3xl w-full overflow-hidden max-h-[92vh] overflow-y-auto"
-            onClick={e => e.stopPropagation()}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Violation snapshot"
-          >
-            <div className="flex items-center justify-between p-4 border-b border-slate-200">
-              <h4 className="font-semibold text-slate-800">Violation Snapshot</h4>
-              <button
-                onClick={() => setSnapshotView(null)}
-                className="text-sm text-slate-500 hover:text-slate-800"
-                title="Close (Esc)"
-              >
-                Close
-              </button>
-            </div>
-            <div className="p-4 bg-slate-50">
-              <img src={snapshotView} alt="Violation snapshot" className="w-full h-auto rounded-lg border border-slate-200" />
-            </div>
-          </div>
-        </div>
-      )}
+      <EvidenceLightbox evidence={evidenceView} onClose={() => setEvidenceView(null)} />
     </div>
   );
 };

@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/_bootstrap.php';
 
+/** Upper bound for one stored evidence image (base64 data URL characters). */
+const VIOLATION_SNAPSHOT_MAX_CHARS = 1500000;
+
 function datetime_to_ms(?string $dt): ?int {
     if ($dt === null) return null;
     $ts = strtotime($dt);
@@ -63,6 +66,21 @@ if ($method === 'GET') {
     // ?noSnapshots=1 skips the base64 evidence images (often tens of KB each). Count-only callers like
     // the Dashboard tile poll 200 rows every 15 s and never display them.
     $snapshotColumn = (($_GET['noSnapshots'] ?? '') === '1') ? 'NULL AS snapshot_base64' : 'vl.snapshot_base64';
+    // Paging for report exports (fetchIncidents in services/resultReports.ts).
+    $offset = isset($_GET['offset']) ? max(0, (int)$_GET['offset']) : 0;
+    // ?ids=1,2,3 loads specific rows (with their evidence images): screens poll the feed with
+    // noSnapshots=1 and fetch only the images they actually show — combined camera + screen
+    // evidence is ~100-250 KB per image, far too much to re-download on every poll.
+    $idFilter = [];
+    if (isset($_GET['ids'])) {
+        foreach (explode(',', (string)$_GET['ids']) as $rawId) {
+            $rawId = trim($rawId);
+            if ($rawId !== '' && ctype_digit($rawId)) $idFilter[] = (int)$rawId;
+            if (count($idFilter) >= 200) break;
+        }
+        $idFilter = array_values(array_unique($idFilter));
+        if (count($idFilter) === 0) json_response(['violations' => []]);
+    }
     if (!db_table_exists($pdo, 'violation_logs') || !db_table_exists($pdo, 'exam_sessions')) {
         json_response(['violations' => []]);
     }
@@ -84,6 +102,7 @@ if ($method === 'GET') {
                 ' . ($hasConfidence ? 'vl.confidence' : 'NULL AS confidence') . ',
                 vl.description,
                 ' . $snapshotColumn . ',
+                (vl.snapshot_base64 IS NOT NULL) AS has_snapshot,
                 ' . ($hasMetadataJson ? 'vl.metadata_json' : 'NULL AS metadata_json') . ',
                 ' . ($hasReviews ? 'vr.decision' : 'NULL') . ' AS review_decision,
                 ' . ($hasReviews ? 'vr.note' : 'NULL') . ' AS review_note,
@@ -93,11 +112,17 @@ if ($method === 'GET') {
             JOIN exam_sessions es ON es.id = vl.session_id
             ' . ($hasReviews ? 'LEFT JOIN violation_reviews vr ON vr.violation_id = vl.id' : '') . '
             WHERE vl.session_id = ? AND es.company_id = ?
+            ' . (count($idFilter) > 0 ? 'AND vl.id IN (' . implode(',', array_fill(0, count($idFilter), '?')) . ')' : '') . '
             ORDER BY vl.occurred_at DESC
-            LIMIT ?');
-        $stmt->bindValue(1, $sessionId, PDO::PARAM_INT);
-        $stmt->bindValue(2, $companyId, PDO::PARAM_INT);
-        $stmt->bindValue(3, $limit, PDO::PARAM_INT);
+            LIMIT ? OFFSET ?');
+        $bindIndex = 1;
+        $stmt->bindValue($bindIndex++, $sessionId, PDO::PARAM_INT);
+        $stmt->bindValue($bindIndex++, $companyId, PDO::PARAM_INT);
+        foreach ($idFilter as $id) {
+            $stmt->bindValue($bindIndex++, $id, PDO::PARAM_INT);
+        }
+        $stmt->bindValue($bindIndex++, $limit, PDO::PARAM_INT);
+        $stmt->bindValue($bindIndex++, $offset, PDO::PARAM_INT);
         $stmt->execute();
         $rows = $stmt->fetchAll();
         $stmt->closeCursor();
@@ -113,6 +138,7 @@ if ($method === 'GET') {
                 ' . ($hasConfidence ? 'vl.confidence' : 'NULL AS confidence') . ',
                 vl.description,
                 ' . $snapshotColumn . ',
+                (vl.snapshot_base64 IS NOT NULL) AS has_snapshot,
                 ' . ($hasMetadataJson ? 'vl.metadata_json' : 'NULL AS metadata_json') . ',
                 ' . ($hasReviews ? 'vr.decision' : 'NULL') . ' AS review_decision,
                 ' . ($hasReviews ? 'vr.note' : 'NULL') . ' AS review_note,
@@ -124,8 +150,9 @@ if ($method === 'GET') {
             WHERE vl.company_id = ?
             ' . ($studentFilter !== '' ? 'AND es.student_id = ?' : '') . '
             ' . ($examFilter !== '' ? 'AND es.exam_id = ?' : '') . '
+            ' . (count($idFilter) > 0 ? 'AND vl.id IN (' . implode(',', array_fill(0, count($idFilter), '?')) . ')' : '') . '
             ORDER BY vl.occurred_at DESC
-            LIMIT ?');
+            LIMIT ? OFFSET ?');
         $bindIndex = 1;
         $stmt->bindValue($bindIndex++, $companyId, PDO::PARAM_INT);
         if ($studentFilter !== '') {
@@ -134,7 +161,11 @@ if ($method === 'GET') {
         if ($examFilter !== '') {
             $stmt->bindValue($bindIndex++, $examFilter, PDO::PARAM_STR);
         }
+        foreach ($idFilter as $id) {
+            $stmt->bindValue($bindIndex++, $id, PDO::PARAM_INT);
+        }
         $stmt->bindValue($bindIndex++, $limit, PDO::PARAM_INT);
+        $stmt->bindValue($bindIndex++, $offset, PDO::PARAM_INT);
         $stmt->execute();
         $rows = $stmt->fetchAll();
         $stmt->closeCursor();
@@ -157,6 +188,7 @@ if ($method === 'GET') {
             'confidence' => isset($row['confidence']) && $row['confidence'] !== null ? (float)$row['confidence'] : null,
             'description' => $row['description'],
             'snapshot' => $row['snapshot_base64'] ?? null,
+            'hasSnapshot' => !empty($row['has_snapshot']),
             'metadata' => $metadata,
             'review' => [
                 'decision' => $row['review_decision'] ?? null,
@@ -275,6 +307,12 @@ if ($method === 'POST') {
         $type = strtoupper(trim((string)($v['type'] ?? '')));
         $description = $v['description'] ?? '';
         $snapshot = $v['snapshot'] ?? null;
+        // Evidence images are combined camera + screen JPEGs (~1280x480, normally well under 250 KB,
+        // ~340 KB as base64). Anything far beyond that is not an evidence frame: keep the event but
+        // drop the image rather than storing megabytes per row.
+        if (!is_string($snapshot) || $snapshot === '' || strlen($snapshot) > VIOLATION_SNAPSHOT_MAX_CHARS) {
+            $snapshot = null;
+        }
         $category = trim((string)($v['category'] ?? violation_category_for_type($type)));
         $confidence = isset($v['confidence']) && is_numeric($v['confidence'])
             ? max(0, min(1, (float)$v['confidence']))

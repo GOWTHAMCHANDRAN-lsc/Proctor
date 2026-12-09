@@ -1,8 +1,9 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ExamSession, Student, Exam } from '../../types';
-import { Monitor, Wifi, MapPin, Search, AlertTriangle, Network, RotateCcw } from 'lucide-react';
+import { Monitor, Wifi, MapPin, Search, AlertTriangle, Network, RotateCcw, ShieldAlert } from 'lucide-react';
 import { apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
+import { IncidentEvidenceDialog } from './IncidentEvidenceDialog';
 
 interface MonitoringProps {
   sessions: ExamSession[];
@@ -29,6 +30,10 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'SUSPICIOUS'>('ALL');
   const [resettingKey, setResettingKey] = useState<string | null>(null);
+  // The attempt whose proctoring incidents + evidence are open in the evidence dialog.
+  const [evidenceFor, setEvidenceFor] = useState<null | {
+    examId: string; studentId: string; fromTs: number; toTs: number | null; candidate: string; examTitle: string;
+  }>(null);
   // Resetting a MAC binding is ADMIN / SUPER_ADMIN only server-side (sessions.php reset_mac), so a
   // proctor would only ever get "Failed to reset MAC binding." — don't offer them the button.
   const canResetMac = ['ADMIN', 'SUPER_ADMIN'].includes(getStoredAdminRole());
@@ -253,6 +258,26 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
                                      )}
                                  </div>
                                  <div className="flex items-center gap-2">
+                                     <button
+                                       onClick={() => {
+                                         // Events of THIS attempt: from its start until a newer attempt began.
+                                         const newer = sessions
+                                           .filter(s => s.examId === session.examId && s.studentId === session.studentId && s.startTime > session.startTime)
+                                           .map(s => s.startTime);
+                                         setEvidenceFor({
+                                           examId: session.examId,
+                                           studentId: session.studentId,
+                                           fromTs: session.startTime,
+                                           toTs: newer.length ? Math.min(...newer) : null,
+                                           candidate: `${session.studentName} (${session.studentReg})`,
+                                           examTitle: session.examTitle,
+                                         });
+                                       }}
+                                       className="flex items-center gap-1 px-3 py-1 rounded-full text-xs font-bold border border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100"
+                                       title="Proctoring incidents of this attempt with camera + screen evidence"
+                                     >
+                                       <ShieldAlert size={12} /> Evidence
+                                     </button>
                                      {!session.isLatestAttempt ? (
                                        <span className="text-[11px] font-semibold text-slate-400" title="A newer attempt exists for this student and exam — manage it from that row.">
                                          Superseded
@@ -342,6 +367,9 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
          </div>
          <Pagination state={paging} label="sessions" />
       </div>
+      {evidenceFor && (
+        <IncidentEvidenceDialog {...evidenceFor} onClose={() => setEvidenceFor(null)} />
+      )}
     </div>
   );
 };

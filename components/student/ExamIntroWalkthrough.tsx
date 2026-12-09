@@ -192,13 +192,14 @@ export const ExamIntroWalkthrough: React.FC<ExamIntroWalkthroughProps> = ({
       body: (
         <div className="space-y-2">
           <p className="text-slate-600 text-sm leading-relaxed">
-            When the share dialog opens, you must choose the <strong>"Entire Screen"</strong> tab — not a
-            Window and not a browser Tab — then pick your monitor and click <strong>Share</strong>.
+            When the share dialog opens, select <strong>'Entire screen'</strong>, click your screen, then
+            click <strong>Share</strong>. (Not a Window and not a browser Tab — the dialog normally opens on
+            'Entire screen' already.)
           </p>
           <div className="flex items-start gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
             <EyeOff size={14} className="mt-0.5 shrink-0 text-amber-600" />
-            If you share a Window or a Tab, the system will reject it and ask you to redo it — so pick
-            "Entire Screen" the first time to avoid the extra step.
+            If you share a Window or a Tab, you will simply be asked to share again (it is not counted
+            against you) — so pick 'Entire screen' the first time to avoid the extra step.
           </div>
         </div>
       ),

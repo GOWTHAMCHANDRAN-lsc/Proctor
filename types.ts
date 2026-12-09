@@ -204,6 +204,11 @@ export interface Exam {
   // True = every attempt ends at endTime, so a late starter gets less than durationMinutes.
   // False (default) = each attempt runs its full durationMinutes from its own start.
   endAtExamClose?: boolean;
+  // Late entry window (default off). On = a candidate may START the exam only until
+  // startTime + lateEntryMinutes (1–240); an attempt already started is never affected. Enforced by
+  // sessions.php start (LATE_ENTRY_CLOSED).
+  lateEntryEnabled?: boolean;
+  lateEntryMinutes?: number;
   attemptPolicy?: 'LAST'; // Multi-attempt scoring policy disabled; always last attempt
   reconnectLimit?: number; // Allowed reconnection attempts for active sessions
   passPercent?: number; // Percentage required to pass the exam

@@ -23,9 +23,9 @@ import { ExamResult } from './components/student/ExamResult';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UserRole, Exam, Student, ViolationLog, Question, ExamSession, CandidateResult } from './types';
 import { MOCK_EXAMS, MOCK_STUDENTS, MOCK_SESSIONS } from './services/mockStore';
-import { ArrowRight, KeyRound, AlertCircle } from 'lucide-react';
+import { ArrowRight, KeyRound, AlertCircle, Clock } from 'lucide-react';
 import { apiGet, apiPost, resetAuthExpiryGuard, getApiErrorMessage, ApiError } from './services/api';
-import { resolveExamTimezone, formatScheduleShort } from './services/timezone';
+import { resolveExamTimezone, formatScheduleShort, formatTimeInZone, timezoneName } from './services/timezone';
 
 const ADMIN_SESSION_KEY = 'pg_admin_session';
 const ADMIN_SESSION_LEGACY_KEY = 'pg_admin_authed';
@@ -336,6 +336,21 @@ const parseApiErrorPayload = (message: string) => {
 // Same reading as ExamTake: an absent mode means PROCTORED (every exam created before the setting).
 const isExamProctored = (exam: Exam): boolean =>
   String(exam.proctoringConfig?.mode ?? 'PROCTORED').toUpperCase() !== 'UNPROCTORED';
+
+// Late entry window (exam editor): the moment a candidate can no longer START the exam, or null when
+// the exam has no window. Display only — sessions.php start is the authority (LATE_ENTRY_CLOSED).
+const lateEntryCutoff = (exam: Exam): number | null => {
+  if (!exam.lateEntryEnabled || !Number.isFinite(exam.startTime)) return null;
+  const raw = Math.trunc(Number(exam.lateEntryMinutes ?? 10));
+  const minutes = Number.isFinite(raw) ? Math.min(240, Math.max(1, raw)) : 10;
+  return exam.startTime + minutes * 60000;
+};
+
+// "10:10 AM (India Time)" in the exam's timezone.
+const formatExamClock = (epoch: number, exam: Exam): string => {
+  const tz = resolveExamTimezone(exam.timezone);
+  return `${formatTimeInZone(epoch, tz)} (${timezoneName(tz)})`;
+};
 
 const buildPreStartInstructions = (exam: Exam): string[] => {
   const lines: string[] = [];
@@ -924,6 +939,8 @@ const StudentApp: React.FC = () => {
     requestType?: 'REATTEMPT' | 'DEVICE_CHANGE';
     status: 'REQUIRED' | 'PENDING' | 'REVOKED';
     message: string;
+    // What the admin sees as the request's reason when the candidate adds no comment (defaults to message).
+    reason?: string;
     sessionId?: number | null;
     previousDeviceFingerprint?: string | null;
     newDeviceFingerprint?: string | null;
@@ -973,6 +990,18 @@ const StudentApp: React.FC = () => {
     token: string;
   } | null>(null);
   const [isDirectLinkMode, setIsDirectLinkMode] = useState(false);
+  // Set when sessions.php start refused a late FIRST entry (LATE_ENTRY_CLOSED): the pre-start card is
+  // replaced by a friendly "entry has closed" screen instead of a red error.
+  const [lateEntryBlock, setLateEntryBlock] = useState<{ closedAt: number | null; message: string } | null>(null);
+  // Re-renders the pre-start card while a late-entry cut-off is ahead, so "Entry allowed until"
+  // turns into "Entry closed at" without a reload.
+  const [preStartNow, setPreStartNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!preStartContext?.exam.lateEntryEnabled) return;
+    setPreStartNow(Date.now());
+    const timer = window.setInterval(() => setPreStartNow(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [preStartContext]);
 
   // Canonicalise a possibly-mangled ?token= value to the same clean base64url the server minted.
   // Links get corrupted in transit, so normalise defensively:
@@ -1052,6 +1081,7 @@ const StudentApp: React.FC = () => {
       setTokenError('');
       setAccessRequestContext(null);
       setPreStartContext(null);
+      setLateEntryBlock(null);
       setStudentCompanyId(parsedCompanyId);
       storeStudentCompanyId(parsedCompanyId);
       storeStudentExamToken(cleanToken);
@@ -1119,6 +1149,7 @@ const StudentApp: React.FC = () => {
     setExams([]);
     setPreStartContext(null);
     setAccessRequestContext(null);
+    setLateEntryBlock(null);
     studentDataUnreachableRef.current = false;
   }, [studentCompanyId, examTokenKey]);
 
@@ -1180,6 +1211,7 @@ const StudentApp: React.FC = () => {
     try {
       setTokenError('');
       setAccessRequestContext(null);
+      setLateEntryBlock(null);
       const payload = parseTokenPayload(token);
       const rawCompanyId = payload?.cid ?? payload?.companyId ?? payload?.company_id ?? studentCompanyId ?? 1;
       const payloadCompanyId = Number(rawCompanyId);
@@ -1281,13 +1313,44 @@ const StudentApp: React.FC = () => {
       setExamResults(null);
       setExamServerResult(null);
       setAccessRequestContext(null);
+      setLateEntryBlock(null);
       setPreStartContext(null);
       window.history.replaceState({}, document.title, window.location.pathname);
     } catch (e: any) {
       const msg = String(e?.message || '');
       const parsed = parseApiErrorPayload(msg) as any;
       const errCode = parsed?.error || '';
-      if (errCode === 'ACCESS_REQUEST_REQUIRED' || errCode === 'ACCESS_REQUEST_PENDING' || errCode === 'ACCESS_REQUEST_REVOKED') {
+      if (errCode === 'LATE_ENTRY_CLOSED') {
+        // A first entry after the exam's late-entry cut-off. Not an error on the candidate's part to
+        // fix, so no red banner: show the "entry has closed" screen, with the option to ask the
+        // coordinator (a granted request lets them start — sessions.php late_entry_override()).
+        const closedAt = typeof parsed?.entryClosedAt === 'number' && Number.isFinite(parsed.entryClosedAt)
+          ? parsed.entryClosedAt
+          : lateEntryCutoff(preStartContext.exam);
+        const closedLabel = closedAt !== null ? formatExamClock(closedAt, preStartContext.exam) : null;
+        const requestStatus = String(parsed?.requestStatus || '').toUpperCase();
+        setTokenError('');
+        setLateEntryBlock({
+          closedAt,
+          message: closedLabel
+            ? `Entry closed at ${closedLabel}. Contact your exam coordinator.`
+            : (parsed?.message || 'Entry to this exam has closed. Contact your exam coordinator.'),
+        });
+        setAccessRequestContext({
+          examId: preStartContext.exam.id,
+          studentId: preStartContext.student.id,
+          requestType: 'REATTEMPT',
+          status: requestStatus === 'PENDING' ? 'PENDING' : requestStatus === 'REVOKED' ? 'REVOKED' : 'REQUIRED',
+          message: requestStatus === 'PENDING'
+            ? 'Your request to start late is waiting for your coordinator. Once it is approved, click Try Again.'
+            : requestStatus === 'REVOKED'
+              ? 'Your request to start late was declined. Contact your exam coordinator.'
+              : 'If you have a valid reason for arriving late, you can ask your coordinator to let you start.',
+          reason: closedLabel
+            ? `Late entry: arrived after entry closed at ${closedLabel}.`
+            : 'Late entry: arrived after entry closed.',
+        });
+      } else if (errCode === 'ACCESS_REQUEST_REQUIRED' || errCode === 'ACCESS_REQUEST_PENDING' || errCode === 'ACCESS_REQUEST_REVOKED') {
         const status = errCode === 'ACCESS_REQUEST_PENDING'
           ? 'PENDING'
           : errCode === 'ACCESS_REQUEST_REVOKED'
@@ -1358,7 +1421,7 @@ const StudentApp: React.FC = () => {
         examId: accessRequestContext.examId,
         studentId: accessRequestContext.studentId,
         requestType: accessRequestContext.requestType || 'REATTEMPT',
-        reason: comment || accessRequestContext.message,
+        reason: comment || accessRequestContext.reason || accessRequestContext.message,
         sessionId: accessRequestContext.sessionId ?? null,
         previousDeviceFingerprint: accessRequestContext.previousDeviceFingerprint ?? null,
         newDeviceFingerprint: accessRequestContext.newDeviceFingerprint ?? null,
@@ -1539,6 +1602,57 @@ const StudentApp: React.FC = () => {
     );
   };
 
+  // Pre-start line for an exam with a late-entry window. After the cut-off the Start button stays: a
+  // candidate who already started (or whom the coordinator let back in) can still get in, and the
+  // server decides.
+  const renderLateEntryNotice = (exam: Exam) => {
+    const cutoff = lateEntryCutoff(exam);
+    if (cutoff === null) return null;
+    if (preStartNow < cutoff) {
+      return (
+        <div role="status" className="flex items-start gap-2 rounded-lg border border-blue-100 bg-blue-50 p-3 text-sm text-blue-800">
+          <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+          <span>Entry allowed until <span className="font-semibold">{formatExamClock(cutoff, exam)}</span>. After that you will not be able to start this exam.</span>
+        </div>
+      );
+    }
+    return (
+      <div role="status" className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+        <Clock size={16} className="mt-0.5 shrink-0" aria-hidden="true" />
+        <span>Entry closed at <span className="font-semibold">{formatExamClock(cutoff, exam)}</span>. If you already started this exam, click Start Test to continue.</span>
+      </div>
+    );
+  };
+
+  // Shown in place of the pre-start card when the server refused a late first entry.
+  const renderLateEntryBlocked = (includeRequestAction: boolean) => {
+    if (!lateEntryBlock || !preStartContext) return null;
+    return (
+      <div className="space-y-4 rounded-xl border border-amber-200 bg-white p-6 text-center">
+        <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-full bg-amber-100 text-amber-700">
+          <Clock size={24} aria-hidden="true" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="text-lg font-semibold text-slate-900">Entry to this exam has closed</h2>
+          <p className="text-sm text-slate-600">{lateEntryBlock.message}</p>
+        </div>
+        <div className="text-xs text-slate-500">
+          {preStartContext.exam.title} · {preStartContext.student.fullName}
+          {preStartContext.student.registrationId ? ` (${preStartContext.student.registrationId})` : ''}
+        </div>
+        {includeRequestAction && <div className="text-left">{renderAccessRequestAction()}</div>}
+        <button
+          type="button"
+          onClick={handleStartExam}
+          disabled={startExamBusy}
+          className="w-full py-3 rounded-xl border border-slate-200 text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+        >
+          {startExamBusy ? 'Checking...' : 'Try Again'}
+        </button>
+      </div>
+    );
+  };
+
   if (activeExam && currentStudent) {
     const examCrashMessage = 'Your answers are saved as you go. Reload this page to get back into your exam.';
     if (examResults) {
@@ -1596,6 +1710,7 @@ const StudentApp: React.FC = () => {
                   setPreStartContext(null);
                   setTokenError('');
                   setAccessRequestContext(null);
+                  setLateEntryBlock(null);
                 }}
                 className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50"
               >
@@ -1627,7 +1742,9 @@ const StudentApp: React.FC = () => {
                 through their emailed link saw the error with no way to ask for a reattempt. */}
             {!preStartContext && renderAccessRequestAction()}
 
-            {preStartContext && (
+            {preStartContext && lateEntryBlock && renderLateEntryBlocked(true)}
+
+            {preStartContext && !lateEntryBlock && (
               <div className="space-y-4 rounded-xl border border-slate-200 bg-white p-5">
                 <h2 className="text-sm font-semibold uppercase tracking-[0.2em] text-slate-500">Before You Start</h2>
                 <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
@@ -1653,6 +1770,8 @@ const StudentApp: React.FC = () => {
                     ))}
                   </ul>
                 </div>
+
+                {renderLateEntryNotice(preStartContext.exam)}
 
                 {renderAccessRequestAction()}
 
@@ -1715,7 +1834,8 @@ const StudentApp: React.FC = () => {
                 </button>
               </form>
             </div>
-            {preStartContext && (
+            {preStartContext && lateEntryBlock && renderLateEntryBlocked(false)}
+            {preStartContext && !lateEntryBlock && (
               <div className="space-y-3 rounded-xl border border-slate-200 bg-white p-4">
                 <h3 className="text-xs font-semibold text-slate-500 uppercase tracking-[0.2em]">Before You Start</h3>
                 <div className="grid grid-cols-1 gap-2 sm:grid-cols-3 text-sm text-slate-700">
@@ -1731,6 +1851,7 @@ const StudentApp: React.FC = () => {
                     ))}
                   </ul>
                 </div>
+                {renderLateEntryNotice(preStartContext.exam)}
                 <button
                   type="button"
                   onClick={handleStartExam}

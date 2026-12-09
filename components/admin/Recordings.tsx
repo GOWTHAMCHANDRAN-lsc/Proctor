@@ -3,6 +3,8 @@ import { Download, Film, Camera, Monitor, Layers, Search, ShieldAlert, ShieldChe
 import { apiGet, apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, isSustained, formatEpisodeDuration } from '../../services/violationEpisodes';
+import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
+import { EvidenceLightbox, useEvidenceImages, type EvidenceDetails } from './EvidenceViewer';
 import { Exam, RecordingSessionRecord, RecordingSummary, RecordingStreamType, Student, ViolationLog } from '../../types';
 
 interface RecordingsProps {
@@ -13,6 +15,7 @@ interface RecordingsProps {
 interface RecordingViolation extends ViolationLog {
   id?: number | string;
   sessionId?: number | null;
+  hasSnapshot?: boolean;
 }
 
 const VIOLATION_LABELS: Record<ViolationLog['type'], string> = {
@@ -92,7 +95,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
   const [selectedStudentId, setSelectedStudentId] = useState('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'ALL' | RecordingSessionRecord['status']>('ALL');
   const [selectedStreamType, setSelectedStreamType] = useState<'ALL' | RecordingStreamType>('ALL');
-  const [activeStream, setActiveStream] = useState<{ label: string; url: string; live: boolean; startedAt: number } | null>(null);
+  const [activeStream, setActiveStream] = useState<{ label: string; url: string; live: boolean; startedAt: number; studentLabel: string; examLabel: string } | null>(null);
   const [streamRefreshNonce, setStreamRefreshNonce] = useState(0);
   const [videoError, setVideoError] = useState<string | null>(null);
   const [sessionViolations, setSessionViolations] = useState<RecordingViolation[]>([]);
@@ -251,7 +254,14 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
   const paging = usePagination(filtered, `${search}|${selectedExamId}|${selectedStudentId}|${selectedStatus}|${selectedStreamType}`);
 
   // One continuous problem produces 100+ raw rows; the timeline shows real incidents instead.
-  const timeline = useMemo(() => groupViolationEpisodes(sessionViolations), [sessionViolations]);
+  // Evidence images travel as row references (`id:<rowId>`) and load on demand.
+  const timeline = useMemo(() => groupViolationEpisodes(
+    sessionViolations.map(v => ({ ...v, snapshot: v.snapshot || (v.hasSnapshot && v.id != null ? `id:${v.id}` : undefined) })),
+  ), [sessionViolations]);
+  const timelineEvidence = useEvidenceImages(timeline
+    .map(ep => (typeof ep.snapshot === 'string' && ep.snapshot.startsWith('id:') ? ep.snapshot.slice(3) : ''))
+    .filter(Boolean));
+  const [evidenceView, setEvidenceView] = useState<EvidenceDetails | null>(null);
 
   const loadSessionViolations = async (session: RecordingSessionRecord) => {
     const reqId = ++violationsReqRef.current;
@@ -263,7 +273,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
     setViolationsLoading(true);
     try {
       const res = await apiGet<{ violations: RecordingViolation[] }>(
-        `violations.php?sessionId=${session.sessionId}&limit=2000`
+        `violations.php?sessionId=${session.sessionId}&limit=2000&noSnapshots=1`
       );
       if (reqId !== violationsReqRef.current || !mountedRef.current) return;
       const list = Array.isArray(res?.violations) ? res.violations : [];
@@ -292,6 +302,8 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
       url,
       live: session.status === 'RECORDING' || session.status === 'INIT',
       startedAt: session.startedAt,
+      studentLabel: student,
+      examLabel: exam,
     });
     void loadSessionViolations(session);
   };
@@ -656,28 +668,54 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                       // A run of repeats is ONE incident that lasted a while — say so, instead of
                       // listing it a hundred times.
                       const sustained = isSustained(ep);
+                      const label = violationDisplayLabel(ep.type, ep.first.metadata);
+                      const counting = countingLabel(ep.counted, ep.warning, ep.reviewReason);
+                      const ref = typeof ep.snapshot === 'string' ? ep.snapshot : '';
+                      const image = ref.startsWith('id:') ? timelineEvidence[ref.slice(3)] : (ref.startsWith('data:image/') ? ref : null);
+                      const firstText = ep.first.description || '';
+                      const lastText = ep.last.description || '';
                       return (
-                        <button
+                        <div
                           key={ep.key}
+                          role="button"
+                          tabIndex={0}
                           onClick={() => seekToViolation(ep.first)}
-                          className="w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors flex gap-3"
+                          onKeyDown={e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); seekToViolation(ep.first); } }}
+                          className="w-full text-left px-4 py-3 hover:bg-slate-50 transition-colors flex gap-3 cursor-pointer"
                         >
-                          {ep.snapshot ? (
-                            <img
-                              src={ep.snapshot}
-                              alt=""
-                              className="w-14 h-11 object-cover rounded border border-slate-200 shrink-0"
-                            />
+                          {image ? (
+                            <button
+                              type="button"
+                              onClick={e => {
+                                e.stopPropagation();
+                                setEvidenceView({
+                                  src: image,
+                                  title: label,
+                                  at: ep.startTs,
+                                  durationMs: ep.durationMs,
+                                  count: ep.count,
+                                  candidate: activeStream.studentLabel,
+                                  exam: activeStream.examLabel,
+                                  description: [firstText, lastText !== firstText ? lastText : ''].filter(Boolean).join(' '),
+                                  counting,
+                                  severity: sev,
+                                });
+                              }}
+                              className="w-32 shrink-0 rounded border border-slate-200 overflow-hidden bg-slate-900 hover:ring-2 hover:ring-blue-300"
+                              title="Enlarge evidence"
+                            >
+                              <img src={image} alt={`Evidence: ${label}`} className="w-full h-auto block" />
+                            </button>
                           ) : (
-                            <div className="w-14 h-11 rounded border border-slate-200 bg-slate-100 shrink-0" />
+                            <div className={`w-32 h-12 rounded border border-slate-200 bg-slate-100 shrink-0 ${ref && image === undefined ? 'animate-pulse' : ''}`} />
                           )}
                           <div className="min-w-0 flex-1">
                             <div className="flex items-center gap-2">
                               <span className={`text-[10px] px-1.5 py-0.5 rounded-full border ${severityChip[sev]}`}>
                                 {sev.toUpperCase()}
                               </span>
-                              <span className="text-xs font-medium text-slate-800 truncate">
-                                {(VIOLATION_LABELS as Record<string, string>)[ep.type] || ep.type}
+                              <span className="text-xs font-medium text-slate-800 truncate" title={(VIOLATION_LABELS as Record<string, string>)[ep.type] || ep.type}>
+                                {label}
                               </span>
                               {sustained && (
                                 <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-slate-100 text-slate-600 border border-slate-200 shrink-0">
@@ -688,14 +726,20 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                                 {formatOffset(offset)}
                               </span>
                             </div>
-                            <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{ep.description}</p>
+                            <p className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{firstText || ep.description}</p>
+                            {lastText && lastText !== firstText && (
+                              <p className="text-[11px] text-slate-500 line-clamp-1">{lastText}</p>
+                            )}
                             {sustained && (
                               <p className="text-[10px] text-slate-400 mt-0.5">
-                                Continuous — detected {ep.count}× over {formatEpisodeDuration(spanMs)}
+                                Lasted {formatEpisodeDuration(spanMs)} — {ep.count} detection{ep.count === 1 ? '' : 's'}
                               </p>
                             )}
+                            {counting && (
+                              <p className={`text-[10px] mt-0.5 font-semibold ${ep.counted ? 'text-rose-600' : 'text-slate-400'}`}>{counting}</p>
+                            )}
                           </div>
-                        </button>
+                        </div>
                       );
                     })
                   )}
@@ -710,6 +754,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
           </div>
         </div>
       )}
+      <EvidenceLightbox evidence={evidenceView} onClose={() => setEvidenceView(null)} />
     </div>
   );
 };

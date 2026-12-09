@@ -214,7 +214,7 @@ export const PermissionGuide: React.FC<PermissionGuideProps> = ({
     : 'Permissions Were Blocked';
 
   const failureSubtitle = wrongSurface
-    ? 'You shared a window or browser tab. This exam requires your entire screen to be shared.'
+    ? 'Please share your ENTIRE screen (not a window or tab). Select \'Entire screen\', click your screen, then click Share.'
     : problem === 'device-busy'
     ? `Another app is holding your ${deviceNoun} open. Close it, then try again.`
     : problem === 'no-device'
@@ -283,14 +283,14 @@ export const PermissionGuide: React.FC<PermissionGuideProps> = ({
                 <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">1.</span> Tap <strong>“Allow &amp; Continue”</strong> below.</li>
                 <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">2.</span> When {browserLabel[browser]} shows a popup, choose <strong>Allow</strong>.</li>
                 {needsScreen && (
-                  <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">3.</span> For screen sharing, pick <strong>Entire Screen</strong> and press <strong>Share</strong>.</li>
+                  <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">3.</span> For screen sharing, select <strong>&lsquo;Entire screen&rsquo;</strong>, click your screen, then click <strong>Share</strong>.</li>
                 )}
               </>
             ) : wrongSurface ? (
               <>
-                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">1.</span> Press <strong>Try Again</strong> below to reopen the share picker.</li>
-                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">2.</span> Choose the <strong>“Entire Screen”</strong> tab (not Window or Chrome Tab).</li>
-                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">3.</span> Select your monitor's thumbnail, then press <strong>Share</strong>.</li>
+                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">1.</span> Press <strong>Try Again</strong> below to reopen the share picker (this is not counted against you).</li>
+                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">2.</span> Select <strong>&lsquo;Entire screen&rsquo;</strong> (not Window or Chrome Tab).</li>
+                <li className="flex gap-2"><span className="font-bold text-[var(--lsc-primary,#1d4ed8)]">3.</span> Click your screen, then click <strong>Share</strong>.</li>
               </>
             ) : hardwareIssue ? (
               problem === 'device-busy' ? (

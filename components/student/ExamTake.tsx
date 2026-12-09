@@ -8,8 +8,122 @@ import { PermissionGuide } from './PermissionGuide';
 import { ExamIntroWalkthrough } from './ExamIntroWalkthrough';
 import { countWords, truncateToWords } from '../../services/wordCount';
 import { resolveExamTimezone, formatScheduleLabel } from '../../services/timezone';
+import { grabEvidenceFrames, composeEvidence, releaseEvidenceFrames, type EvidenceFrames, type EvidenceFocus } from '../../services/evidenceCapture';
+import { violationDisplayLabel } from '../../services/violationLabels';
 
 type ViolationCategory = 'camera' | 'microphone' | 'fullscreen' | 'copyPaste' | 'tabSwitch' | 'environment';
+
+// ── Violation counting policy ────────────────────────────────────────────────────────────────────
+// Every detector hit is still RECORDED as evidence, but only the first hit of a real INCIDENT can
+// count toward an exam's violation limit, and only when the incident is a clear, sustained one.
+// See the "Incident-based counting" block inside the component for how these are applied.
+
+/** Why an event is kept for review only — it never counts toward a violation limit. */
+type ReviewReason = 'device' | 'ambiguous' | 'brief' | 'unconfirmed' | 'during_recovery' | 'policy';
+
+/**
+ * Types that are review-only by policy: object labels (book/laptop/tv — the exam laptop itself and
+ * monitor edges are common false positives), the AI's behavioural narratives, and location drift.
+ * They are flagged for the proctor with evidence; they can't end an attempt.
+ */
+const REVIEW_ONLY_TYPES: Partial<Record<ViolationLog['type'], ReviewReason>> = {
+  ANOMALY_OBJECT: 'ambiguous',
+  SUSPICIOUS_BEHAVIOR: 'ambiguous',
+  LOCATION_CHANGE: 'policy',
+};
+
+/**
+ * Continuous detectors re-report a problem for as long as it lasts. A new detection only opens a NEW
+ * incident once the condition has been clear (no positive AI/mic reading) for this long; until then
+ * it is the same incident — recorded as evidence, never counted again. Discrete events (tab switch,
+ * fullscreen exit) are absent here: each confirmed occurrence is its own incident.
+ */
+const INCIDENT_CLEAR_MS: Partial<Record<ViolationLog['type'], number>> = {
+  NO_FACE: 20000,
+  MULTIPLE_FACES: 20000,
+  GAZE_AWAY: 15000,
+  PHONE_DETECTED: 20000,
+  IDENTITY_CHANGE: 30000,
+  AUDIO_DETECTED: 15000,
+  ANOMALY_OBJECT: 30000,
+  SUSPICIOUS_BEHAVIOR: 60000,
+  COPY_PASTE: 10000, // a burst of blocked shortcuts (Ctrl+C then Ctrl+V) is one attempt
+};
+
+/** Browser events are about what is on the SCREEN; everything else is about the camera. */
+const SCREEN_FOCUS_TYPES = new Set<ViolationLog['type']>(['TAB_SWITCH', 'FULLSCREEN_EXIT', 'COPY_PASTE']);
+
+/** A continuing incident re-attaches a fresh evidence image at most this often. */
+const EVIDENCE_REFRESH_MS = 60000;
+
+/**
+ * The limit actually enforced: the candidate always sees at least one warning (with the remaining
+ * count) before an automatic termination, so a configured limit of 1 ends the attempt on the 2nd
+ * counted incident. Mirrors violation_effective_limit() in api/sessions.php. 0 = no limit.
+ */
+const effectiveLimit = (limit: number): number => (limit > 0 ? Math.max(2, limit) : 0);
+
+const CATEGORY_WARNING_LABEL: Record<ViolationCategory, string> = {
+  tabSwitch: 'leaving the exam window',
+  fullscreen: 'leaving fullscreen',
+  copyPaste: 'copy / paste or print attempts',
+  camera: 'camera incidents (face, another person, phone, looking away)',
+  microphone: 'talking incidents',
+  environment: 'location changes',
+};
+
+// ── Leaving the exam window / fullscreen: how long before it counts ──────────────────────────────
+/** Exam tab hidden (a real tab/app switch) this long → counted. Was 600 ms. */
+const HIDDEN_CONFIRM_MS = 1500;
+/** Shorter hides are recorded for review only (not counted) when at least this long. */
+const HIDDEN_BRIEF_RECORD_MS = 400;
+/**
+ * Window unfocused while the exam stays visible (browser UI — e.g. the screen-share bar's
+ * "Hide" / "Stop sharing" buttons — or another window): counted only when focus stays away with no
+ * mouse activity over the exam for longer than 5 s. Was 1.2 s.
+ */
+const BLUR_GRACE_MS = 6000;
+/** …and while the exam is still fullscreen (it fills the screen, so the page is still in view). */
+const BLUR_GRACE_FULLSCREEN_MS = 15000;
+/** After this long unfocused the candidate is asked to click back into the exam. */
+const BLUR_NUDGE_MS = 2500;
+/** Out of fullscreen this long without returning → counted. Was 600 ms. */
+const FULLSCREEN_CONFIRM_MS = 5000;
+/** Shorter exits are recorded for review only when at least this long. */
+const FULLSCREEN_BRIEF_RECORD_MS = 300;
+
+// ── AI detection confirmation (camera) ───────────────────────────────────────────────────────────
+/** Readings further apart than this break every "continuous" timer (AI slow/offline, tab throttled). */
+const AI_READING_GAP_RESET_MS = 4000;
+/** Gaze-away is never judged on less than this many seconds of continuous look-away. */
+const GAZE_MIN_SECONDS = 5;
+/** …and on at least this many off-screen readings (a slow AI can't stretch 2 frames over 5 s). */
+const GAZE_MIN_READINGS = 4;
+/** A second person must be seen in at least this many readings (plus 3 s) before it is written up. */
+const MULTI_FACE_MIN_READINGS = 3;
+/** A phone counts once seen in ≥ 3 readings within 8 s, spanning ≥ 1 s (never one frame). */
+const PHONE_CONFIRM_HITS = 3;
+const PHONE_CONFIRM_WINDOW_MS = 8000;
+const PHONE_CONFIRM_SPAN_MS = 1000;
+/** An identity mismatch counts once reported in ≥ 3 readings within 12 s. */
+const IDENTITY_CONFIRM_HITS = 3;
+const IDENTITY_CONFIRM_WINDOW_MS = 12000;
+
+const formatAwayDuration = (ms: number): string => {
+  const s = Math.max(0, ms / 1000);
+  if (s < 10) return `${s.toFixed(1)} s`;
+  if (s < 60) return `${Math.round(s)} s`;
+  const m = Math.floor(s / 60);
+  const r = Math.round(s % 60);
+  return r ? `${m} min ${r} s` : `${m} min`;
+};
+
+/** Resolve within `ms`, or with null (the promise keeps running; its result is ignored). */
+const settleWithin = <T,>(p: Promise<T>, ms: number): Promise<T | null> =>
+  new Promise(resolve => {
+    const t = window.setTimeout(() => resolve(null), ms);
+    p.then(v => { window.clearTimeout(t); resolve(v); }, () => { window.clearTimeout(t); resolve(null); });
+  });
 
 // Deterministic shuffle so MATCHING right-columns / ORDERING items present in a fixed,
 // non-authoring order to the candidate but never reshuffle across re-renders. Seeded by the
@@ -381,6 +495,25 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     tabSwitch: 0,
     environment: 0,
   });
+  // Open incident per detector key (type, or type:reviewReason). See "Incident-based counting".
+  const incidentsRef = useRef<Record<string, {
+    id: string;
+    startedAt: number;
+    lastActiveAt: number;
+    events: number;
+    lastEvidenceAt: number;
+  }>>({});
+  // Evidence images still being composed / delivered — a termination waits (bounded) for them.
+  const pendingEvidenceRef = useRef<Set<Promise<void>>>(new Set());
+  // The explicit "Warning N of M" card shown before any automatic termination.
+  const [limitWarning, setLimitWarning] = useState<null | {
+    title: string;
+    what: string;
+    detail: string;
+    count: number;
+    limit: number;
+    category: ViolationCategory;
+  }>(null);
   const categoryLimits: Record<ViolationCategory, number> = {
     camera: Math.max(0, Number(exam.proctoringConfig?.violationLimits?.camera ?? 0)),
     microphone: Math.max(0, Number(exam.proctoringConfig?.violationLimits?.microphone ?? 0)),
@@ -430,7 +563,8 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     aiNote: string | null;
   }>({ faceCount: null, gazeAway: false, eyesClosed: false, mouthOpen: false, phone: false, multipleFaces: false, riskScore: null, riskLevel: null, aiNote: null });
   const lastPushedViolationRef = useRef<ViolationLog['type'] | null>(null);
-  const lastViolationTimeByType = useRef<Partial<Record<ViolationLog['type'], number>>>({});
+  // Cooldown clock per detector key (type, or type:reviewReason for review-only variants).
+  const lastViolationTimeByType = useRef<Record<string, number>>({});
   const audioContextRef = useRef<AudioContext | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   // An unproctored exam needs no device permission at all, so it starts 'granted' — otherwise the
@@ -462,6 +596,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const [screenShareStatus, setScreenShareStatus] = useState<'pending' | 'granted' | 'denied'>('pending');
   // Primary camera/mic tracks ended mid-exam (permission revoked, device pulled, driver crash).
   const [streamLost, setStreamLost] = useState(false);
+  // The candidate's screen share ended mid-exam (e.g. "Stop sharing" on the browser's sharing bar).
+  // Recoverable in place: the exam pauses and offers "Share entire screen again" — never a strike.
+  const [screenShareLost, setScreenShareLost] = useState(false);
+  const [reshareBusy, setReshareBusy] = useState(false);
+  const [reshareError, setReshareError] = useState<string | null>(null);
   // Device capabilities are resolved once per mount. On mobile/iOS the screen-capture
   // and fullscreen APIs are unavailable, so we run a reduced (but still enforced)
   // proctoring profile rather than blocking the candidate outright.
@@ -551,6 +690,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   // identity template is auto-captured in the background (see the detection loop).
   const examBlocked = deviceBlocked || permissionStatus !== 'granted' || fullscreenBlocked
     || (screenCaptureRequired && screenShareStatus !== 'granted') || streamLost;
+  useEffect(() => {
+    deviceRecoveryRef.current = streamLost || screenShareLost;
+  }, [streamLost, screenShareLost]);
   const proctoringArmedRef = useRef(false);
   const finishingRef = useRef(false);
   const fullscreenExitConfirmTimeoutRef = useRef<number | null>(null);
@@ -580,6 +722,27 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const isChromeInducedEvent = () =>
     permissionDialogOpenRef.current || Date.now() < tabViolationGraceUntilRef.current;
 
+  // The current "away from the exam" period (tab hidden or window unfocused), if any.
+  const awayRef = useRef<null | {
+    kind: 'hidden' | 'blur';
+    since: number;
+    lastActivity: number;
+    frames: Promise<EvidenceFrames> | null;
+    incidentId: string | null;
+    confirmed: boolean;
+    nudged: boolean;
+  }>(null);
+  // The current fullscreen exit, if any (see the fullscreen enforcement effect).
+  const fsExitRef = useRef<null | {
+    since: number;
+    frames: Promise<EvidenceFrames> | null;
+    incidentId: string | null;
+    confirmed: boolean;
+  }>(null);
+  // True while a device-recovery screen is up (camera/mic lost, screen sharing stopped): leaving the
+  // window then may be the candidate fixing their device, so it is recorded for review only.
+  const deviceRecoveryRef = useRef(false);
+
   // Proctor-timer refs — track how long each condition has been continuously present.
   // Violations fire only after the condition is sustained for the grace period.
   const faceAbsenceStartRef  = useRef<number | null>(null); // when face first disappeared
@@ -587,6 +750,44 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const gazeAwayLastSeenRef  = useRef<number>(0);           // last tick gaze was actually away (flicker tolerance)
   const multiFaceStartRef    = useRef<number | null>(null); // when multiple faces first appeared
   const faceApiReadyRef      = useRef(false);               // true once face-api.js models loaded
+  const lastAiReadingAtRef   = useRef(0);                   // when the last AI reading arrived
+  const gazeAwayReadingsRef  = useRef(0);                   // away readings in the current gaze run
+  const multiFaceReadingsRef = useRef(0);                   // 2+-face readings in the current run
+  const blankFeedStartRef    = useRef<number | null>(null); // when the camera picture went blank/stopped
+  const phoneHitsRef         = useRef<number[]>([]);        // recent phone sightings (timestamps)
+  const identityHitsRef      = useRef<number[]>([]);        // recent identity mismatches (timestamps)
+  const feedProbeCanvasRef   = useRef<HTMLCanvasElement | null>(null);
+
+  // Is the camera itself giving a usable picture? A track that ended / is muted (OS suspended it,
+  // another app grabbed it) or a black / single-colour frame means "no picture", not "no person".
+  const cameraFeedProblem = (videoEl: HTMLVideoElement): null | 'stopped' | 'blank' => {
+    const track = streamRef.current?.getVideoTracks()[0];
+    if (!track || track.readyState !== 'live' || track.muted || !track.enabled) return 'stopped';
+    try {
+      const c = feedProbeCanvasRef.current || (feedProbeCanvasRef.current = document.createElement('canvas'));
+      c.width = 32;
+      c.height = 24;
+      const ctx = c.getContext('2d', { willReadFrequently: true } as any) as CanvasRenderingContext2D | null;
+      if (!ctx) return null;
+      ctx.drawImage(videoEl, 0, 0, 32, 24);
+      const px = ctx.getImageData(0, 0, 32, 24).data;
+      let sum = 0;
+      let sumSq = 0;
+      const n = px.length / 4;
+      for (let i = 0; i < px.length; i += 4) {
+        const y = 0.299 * px[i] + 0.587 * px[i + 1] + 0.114 * px[i + 2];
+        sum += y;
+        sumSq += y * y;
+      }
+      const mean = sum / n;
+      const std = Math.sqrt(Math.max(0, sumSq / n - mean * mean));
+      // Near-black (lens covered / dead sensor) or flat single colour (placeholder frame).
+      if (mean < 12 || std < 4) return 'blank';
+    } catch {
+      // unreadable frame: don't guess
+    }
+    return null;
+  };
 
   // Grace periods — how long a condition must persist before a violation fires.
   // Grace periods balanced like real proctoring systems (Proctorio/Honorlock/Mettl): tolerate
@@ -600,14 +801,18 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const FACE_ABSENT_GRACE_MS = 10000;  // 10s with no face before flagging (matches published instructions)
   // Configurable per exam (Settings > Exam defaults, or per-exam override) — admins can loosen/
   // tighten how many seconds of look-away are tolerated before GAZE_AWAY fires.
-  const GAZE_AWAY_GRACE_MS   = Math.max(1000, (exam.proctoringConfig.proctorTiming?.gazeAwaySeconds ?? 9) * 1000);
+  // BEFORE: floor 1 s (an admin could set 1–2 s and every glance became a violation). NOW: never
+  // below 5 s of continuous, clearly-off-screen head pose; the default stays 9 s.
+  const GAZE_AWAY_GRACE_MS   = Math.max(GAZE_MIN_SECONDS * 1000, (exam.proctoringConfig.proctorTiming?.gazeAwaySeconds ?? 9) * 1000);
   // A single noisy frame (landmark jitter right at the yaw threshold) used to hard-reset the whole
   // accumulated timer, so a genuinely sustained look-away that flickered true/false near the boundary
   // could take far longer than GAZE_AWAY_GRACE_MS to fire — in practice this is why GAZE_AWAY had
   // almost stopped firing in production. Tolerate brief flicker back to "not away" the same way a
   // human proctor would (a fraction of a second doesn't mean the candidate looked back).
-  const GAZE_AWAY_FLICKER_TOLERANCE_MS = 1500;
-  const MULTI_FACE_GRACE_MS  = 2500;   // 2.5s with a confirmed 2nd person before flagging (matches published instructions)
+  // 1 s (was 1.5 s): bridges one jittery reading at the ~2/s AI cadence, but a real look back at
+  // the screen restarts the clock — the look-away has to be continuous.
+  const GAZE_AWAY_FLICKER_TOLERANCE_MS = 1000;
+  const MULTI_FACE_GRACE_MS  = 3000;   // 3 s (was 2.5 s) and ≥ MULTI_FACE_MIN_READINGS readings with a 2nd person
   // Configurable per exam (Settings > Exam defaults, or per-exam override) — seconds of sustained
   // talking tolerated before AUDIO_DETECTED fires.
   const AUDIO_GRACE_MS = Math.max(1000, (exam.proctoringConfig.proctorTiming?.audioSeconds ?? 2) * 1000);
@@ -647,6 +852,13 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   // violation log reflect the moment the exam actually ended.
   const answersRef = useRef(answers);
   useEffect(() => { answersRef.current = answers; }, [answers]);
+  // Incidents the candidate was told about (one per incident, not per detector re-hit; the silent
+  // review-only entries — brief hides, lone phone sightings, device problems — are not "alerts").
+  const visibleIncidentCount = useMemo(() => new Set(
+    violations
+      .filter(v => !['brief', 'unconfirmed', 'device'].includes(String(v.metadata?.reviewReason ?? '')))
+      .map(v => String(v.metadata?.incidentId ?? v.timestamp))
+  ).size, [violations]);
   const violationsRef = useRef(violations);
   useEffect(() => { violationsRef.current = violations; }, [violations]);
   const positionRef = useRef({ sectionIdx: 0, questionIdx: 0 });
@@ -1199,18 +1411,41 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     const request = (async () => {
       let screenStream: MediaStream;
       try {
-        screenStream = await navigator.mediaDevices.getDisplayMedia({
-          video: {
-            // 'monitor' as a preference nudges Chrome/Edge to default to the "Entire Screen" tab
-            // in the picker. It's a hint, not a hard filter — the candidate can still switch tabs
-            // in the picker, so we also verify what they actually picked below and reject it.
-            displaySurface: 'monitor',
-            frameRate: { ideal: 15, max: 20 },
-            width: { ideal: 1920, max: 1920 },
-            height: { ideal: 1080, max: 1080 },
-          } as MediaTrackConstraints,
+        // Open the picker on the "Entire screen" tab. Every field below the base constraints is a
+        // Chrome/Edge HINT (unknown to TypeScript's DOM types, hence the cast):
+        //   video.displaySurface 'monitor' — preselect the Entire screen tab;
+        //   monitorTypeSurfaces 'include'  — make sure whole screens are offered;
+        //   selfBrowserSurface 'exclude'   — don't offer this exam tab itself;
+        //   surfaceSwitching 'exclude'     — no "share this tab instead" button mid-exam;
+        //   preferCurrentTab false         — never default to the current tab;
+        //   systemAudio 'exclude'          — the app records no system audio (audio: false).
+        // The candidate can still switch tabs in the picker, so what they picked is verified below.
+        const baseVideo = {
+          frameRate: { ideal: 15, max: 20 },
+          width: { ideal: 1920, max: 1920 },
+          height: { ideal: 1080, max: 1080 },
+        };
+        const hinted = {
+          video: { ...baseVideo, displaySurface: 'monitor' },
           audio: false,
-        });
+          monitorTypeSurfaces: 'include',
+          selfBrowserSurface: 'exclude',
+          surfaceSwitching: 'exclude',
+          preferCurrentTab: false,
+          systemAudio: 'exclude',
+        } as unknown as DisplayMediaStreamOptions;
+        try {
+          screenStream = await navigator.mediaDevices.getDisplayMedia(hinted);
+        } catch (err) {
+          // A browser that rejects the unknown hints (TypeError / OverconstrainedError): retry once
+          // with the plain constraints. A real cancel/deny (NotAllowedError…) is passed through.
+          const name = (err as { name?: string } | null)?.name || '';
+          if (!(err instanceof TypeError) && name !== 'TypeError' && name !== 'OverconstrainedError') throw err;
+          screenStream = await navigator.mediaDevices.getDisplayMedia({
+            video: baseVideo as MediaTrackConstraints,
+            audio: false,
+          });
+        }
       } finally {
         // Always clear the flag — even if the user cancels the dialog. Then keep suppressing
         // tab-switch/blur for a few seconds: Chrome shows the "sharing your screen" bar right
@@ -1232,12 +1467,23 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       setTrackContentHint(track, 'detail');
       if (track) {
         track.onended = () => {
-          // Screen sharing is compulsory — if it stops mid-exam, block the exam.
-          if (!finishOnceRef.current) {
+          // Screen sharing is compulsory — if it stops mid-exam the exam PAUSES (clock stops) and the
+          // candidate is asked to share again, in place. BEFORE: this blocked the exam behind a
+          // "refresh the page" screen and was recorded as a counted camera (NO_FACE) violation, so
+          // one click on the share bar's "Stop sharing" could end an attempt. NOW: review-only.
+          if (!finishOnceRef.current && screenStreamRef.current === screenStream) {
             screenStreamRef.current = null;
+            // Clicking "Stop sharing" blurs the page — that click is not leaving the exam.
+            suppressTabViolationsFor(6000);
+            setReshareError(null);
             setScreenShareStatus('denied');
-            setStreamLost(true);
-            triggerProctorFeedback('NO_FACE', 'Screen sharing was stopped. Please re-share your screen to continue.', { bypassActive: true });
+            setScreenShareLost(true);
+            triggerProctorFeedback('NO_FACE', 'Screen sharing was stopped. The exam is paused until the entire screen is shared again.', {
+              bypassActive: true,
+              reviewOnly: 'device',
+              silent: true,
+              metadata: { event: 'screen_share_stopped' },
+            });
           }
         };
       }
@@ -1383,7 +1629,14 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         track.onended = () => {
           if (!finishOnceRef.current) {
             setStreamLost(true);
-            triggerProctorFeedback('NO_FACE', `${track.kind === 'video' ? 'Camera' : 'Microphone'} was disconnected. Please reconnect and refresh.`, { bypassActive: true });
+            // A device problem, not conduct: recorded for review, never counted toward a limit
+            // (BEFORE: a counted camera violation — an unplugged webcam could end the attempt).
+            triggerProctorFeedback('NO_FACE', `${track.kind === 'video' ? 'Camera' : 'Microphone'} was disconnected. Please reconnect it and refresh the page.`, {
+              bypassActive: true,
+              reviewOnly: 'device',
+              silent: true,
+              metadata: { event: track.kind === 'video' ? 'camera_disconnected' : 'microphone_disconnected' },
+            });
           }
         };
       });
@@ -1508,6 +1761,39 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     combinedStreamRef.current = combined;
     setTrackContentHint(combined.getVideoTracks()[0], 'detail');
     createRecorder('combined', combined, { videoBitsPerSecond: 1200000, audioBitsPerSecond: 32000 });
+  };
+
+  // "Share entire screen again" after sharing stopped mid-exam. The combined (screen + camera)
+  // recording keeps one continuous file: its compositor simply switches to the new screen stream.
+  // (The separate screen-only file ends where sharing stopped — a second recorder appended to the
+  // same WebM would make it unplayable.)
+  const handleReshareScreen = async () => {
+    if (reshareBusy) return;
+    setReshareBusy(true);
+    setReshareError(null);
+    try {
+      const stream = await requestScreenCapture();
+      if (!stream) throw new Error('Screen share is required but was not granted.');
+      const base = compositorVideosRef.current?.base;
+      if (base) {
+        base.srcObject = stream;
+        void base.play().catch(() => {});
+      }
+      setScreenShareStatus('granted');
+      setScreenShareLost(false);
+      if (fullscreenEnforced && !document.fullscreenElement) {
+        // The picker can drop fullscreen; the fullscreen overlay takes over from here.
+        setFullscreenBlocked(true);
+      }
+      showStudentNotice('Screen sharing resumed. You can continue your exam.');
+    } catch (err) {
+      // A window/tab pick is just asked again — never logged or counted as a violation.
+      setReshareError(err instanceof WrongDisplaySurfaceError
+        ? 'Please share your ENTIRE screen (not a window or tab). Select \'Entire screen\', click your screen, then click Share.'
+        : 'Screen sharing did not start. Click the button again — select \'Entire screen\', click your screen, then click Share.');
+    } finally {
+      setReshareBusy(false);
+    }
   };
 
   const requestFullscreen = async () => {
@@ -1775,6 +2061,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         const voiceNow = !inCalibration && lipsCorroborate && ((vadSpeechActiveRef.current && isLoud) || profile.voiceStrikes >= 3);
 
         if (voiceNow) {
+          noteConditionActive('AUDIO_DETECTED', nowMs);
           voiceActiveLastSeenRef.current = nowMs;
           if (!voiceActiveStartRef.current) voiceActiveStartRef.current = nowMs;
           if ((nowMs - voiceActiveStartRef.current) >= AUDIO_GRACE_MS) {
@@ -1927,29 +2214,40 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   // Fullscreen enforcement
   useEffect(() => {
     if (!fullscreenEnforced) return;
+    // BEFORE: out of fullscreen for 600 ms → counted. NOW: counted only when the candidate stays out
+    // for FULLSCREEN_CONFIRM_MS (the blocking overlay offers "Enter Fullscreen" meanwhile); a shorter
+    // exit (an accidental Esc) is recorded for review only. Evidence is grabbed at the exit moment.
     const onFsChange = () => {
       const inFs = !!document.fullscreenElement;
       if (!inFs) {
         setFullscreenBlocked(true);
+        if (fsExitRef.current) return; // already tracking this exit
         // Never flag while a browser permission/screen-picker dialog is open, or during its
         // grace window — showing certain prompts (notably the getDisplayMedia screen picker,
         // e.g. on a re-share after a wrong-surface rejection) can auto-drop fullscreen in
-        // Chrome/Edge with zero user intent. Re-confirm fullscreen is still out a moment later,
-        // mirroring the tab-switch handlers below, so a one-tick blip isn't logged.
+        // Chrome/Edge with zero user intent.
+        if (finishingRef.current || isChromeInducedEvent()) return;
+        const exit: NonNullable<typeof fsExitRef.current> = { since: Date.now(), frames: grabEvidenceNow(), incidentId: null, confirmed: false };
+        fsExitRef.current = exit;
         if (fullscreenExitConfirmTimeoutRef.current !== null) {
           window.clearTimeout(fullscreenExitConfirmTimeoutRef.current);
         }
-        if (!finishingRef.current && !isChromeInducedEvent()) {
-          // Debounced: rapid exit/re-enter flicker (an external-monitor dialog, a driver hiccup)
-          // would otherwise stack an independent confirm timer per flicker; only the latest one
-          // scheduled above survives (the clearTimeout right above cancels any prior pending check).
-          fullscreenExitConfirmTimeoutRef.current = window.setTimeout(() => {
-            fullscreenExitConfirmTimeoutRef.current = null;
-            if (finishingRef.current || isChromeInducedEvent()) return;
-            if (document.fullscreenElement) return;
-            triggerProctorFeedback('FULLSCREEN_EXIT', 'Fullscreen exited. Please return to fullscreen.');
-          }, 600);
-        }
+        fullscreenExitConfirmTimeoutRef.current = window.setTimeout(() => {
+          fullscreenExitConfirmTimeoutRef.current = null;
+          if (fsExitRef.current !== exit || document.fullscreenElement) return;
+          if (finishingRef.current || isChromeInducedEvent()) {
+            // Browser-induced (a permission / screen picker took fullscreen away): not the candidate.
+            fsExitRef.current = null;
+            if (exit.frames) void exit.frames.then(releaseEvidenceFrames);
+            return;
+          }
+          exit.confirmed = true;
+          exit.incidentId = triggerProctorFeedback('FULLSCREEN_EXIT', `Left fullscreen and did not return within ${FULLSCREEN_CONFIRM_MS / 1000} seconds. Please return to fullscreen.`, {
+            frames: exit.frames ?? undefined,
+            metadata: { event: 'fullscreen_exit', confirmAfterMs: FULLSCREEN_CONFIRM_MS },
+          });
+          exit.frames = null;
+        }, FULLSCREEN_CONFIRM_MS);
       } else {
         if (fullscreenExitConfirmTimeoutRef.current !== null) {
           window.clearTimeout(fullscreenExitConfirmTimeoutRef.current);
@@ -1957,6 +2255,26 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         }
         setFullscreenBlocked(false);
         finishingRef.current = false;
+        const exit = fsExitRef.current;
+        fsExitRef.current = null;
+        if (exit) {
+          const outMs = Date.now() - exit.since;
+          if (exit.incidentId) {
+            triggerProctorFeedback('FULLSCREEN_EXIT', `Returned to fullscreen after ${formatAwayDuration(outMs)}.`, {
+              continuation: { incidentId: exit.incidentId, startedAt: exit.since },
+              metadata: { event: 'fullscreen_exit', outMs },
+            });
+          } else if (!exit.confirmed && exit.frames && outMs >= FULLSCREEN_BRIEF_RECORD_MS) {
+            triggerProctorFeedback('FULLSCREEN_EXIT', `Left fullscreen briefly (${formatAwayDuration(outMs)}) and returned — under the ${FULLSCREEN_CONFIRM_MS / 1000} s threshold, not counted.`, {
+              reviewOnly: 'brief',
+              silent: true,
+              frames: exit.frames,
+              metadata: { event: 'fullscreen_exit_brief', outMs },
+            });
+            exit.frames = null;
+          }
+          if (exit.frames) void exit.frames.then(releaseEvidenceFrames);
+        }
       }
     };
     document.addEventListener('fullscreenchange', onFsChange);
@@ -2077,10 +2395,12 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         const videoEl = getProctorVideo();
         if (!videoEl || videoEl.readyState < 2 || videoEl.videoWidth < 60 || videoEl.videoHeight < 60) return;
 
-        const now = Date.now();
+        let now = Date.now();
         let faceCount: number | null = null;
         let gazeAway  = false;
         let headYaw   = 0;
+        let headPitch = 0;
+        let aiResult: Awaited<ReturnType<typeof analyzeFrame>> = null;
 
         // ── Python AI (MediaPipe) — the sole detection engine. Server-side, reliable across
         // all browsers/devices. Drives face count, head-pose gaze, phone, study-material/
@@ -2090,9 +2410,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           try {
             const result = await analyzeFrame(videoEl, aiEnrolledDescriptorRef.current, aiSessionKey);
             if (result) {
+              aiResult = result;
               faceCount = result.faceCount;
               gazeAway  = !!result.lookingAway;        // accurate MediaPipe head-pose + eye-tracking
               headYaw   = Number(result.headYaw ?? 0);
+              headPitch = Number(result.headPitch ?? 0);
               // Feed the live proctor wall with the richest current status (v6/v7 signals).
               liveStatusRef.current = {
                 faceCount,
@@ -2105,32 +2427,6 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
                 riskLevel: result.proctor?.level ?? null,
                 aiNote: result.proctor?.note ?? null,
               };
-              if (result.mouthOpen) lastMouthOpenAtRef.current = now;
-              if (result.phoneDetected)
-                triggerProctorFeedback('PHONE_DETECTED', 'A mobile phone was detected in the camera frame. Please remove it.', { confidence: 0.9, metadata: { severity: 'high' } });
-              if (Array.isArray(result.anomalyObjects) && result.anomalyObjects.length > 0) {
-                const labels = Array.from(new Set(result.anomalyObjects.map(o => o.label))).join(', ');
-                triggerProctorFeedback('ANOMALY_OBJECT', `Unauthorized item detected in frame: ${labels}. Please remove it.`, {
-                  confidence: Math.max(...result.anomalyObjects.map(o => Number(o.score) || 0.6)),
-                  metadata: { severity: 'medium', objects: result.anomalyObjects },
-                });
-              }
-              if (result.identityMatch === false && !faceRecognitionActiveRef.current
-                  && Date.now() >= identityWarmUntilRef.current)
-                triggerProctorFeedback('IDENTITY_CHANGE', 'The person on camera may not match the enrolled student.', { confidence: 0.85, metadata: { severity: 'high' } });
-              // v7 virtual-proctor pattern findings (repeated glances, talking alone, phone after
-              // look-down, extended absence). The server reasons over minutes of behaviour and
-              // already rate-limits per pattern — record each as evidence with its narrative.
-              if (Array.isArray(result.violations)) {
-                for (const v of result.violations) {
-                  if (v?.type === 'SUSPICIOUS_BEHAVIOR' && v.description) {
-                    triggerProctorFeedback('SUSPICIOUS_BEHAVIOR', v.description, {
-                      confidence: Number(v.confidence) || 0.8,
-                      metadata: (v.metadata as Record<string, any>) || { severity: 'medium' },
-                    });
-                  }
-                }
-              }
             }
           } catch {
             // Transient AI error this frame — skip; the next tick retries.
@@ -2138,7 +2434,84 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         }
 
       // ── No reading from the AI this frame (offline or transient error) — skip ─
-      if (faceCount === null) return;
+      if (faceCount === null || !aiResult) return;
+      // The reading describes the frame as of now (the AI round-trip can take seconds).
+      now = Date.now();
+
+      // A gap in readings (AI slow or offline, tab throttled, network blip) means nobody watched the
+      // candidate in between: no "continuous" condition may span it. BEFORE: the timers kept running
+      // across the gap, so one 0-face frame after a 10 s AI outage fired NO_FACE immediately.
+      if (lastAiReadingAtRef.current && now - lastAiReadingAtRef.current > AI_READING_GAP_RESET_MS) {
+        faceAbsenceStartRef.current = null;
+        gazeAwayStartRef.current = null;
+        gazeAwayReadingsRef.current = 0;
+        multiFaceStartRef.current = null;
+        multiFaceReadingsRef.current = 0;
+        blankFeedStartRef.current = null;
+        phoneHitsRef.current = [];
+        identityHitsRef.current = [];
+      }
+      lastAiReadingAtRef.current = now;
+
+      if (aiResult.mouthOpen) lastMouthOpenAtRef.current = now;
+
+      // Phone. BEFORE: one AI frame → counted PHONE_DETECTED. NOW: counted only when the phone is
+      // seen in ≥ PHONE_CONFIRM_HITS readings within PHONE_CONFIRM_WINDOW_MS spanning at least
+      // PHONE_CONFIRM_SPAN_MS; a lone sighting is kept (silently) for review only.
+      if (aiResult.phoneDetected) {
+        noteConditionActive('PHONE_DETECTED', now);
+        const hits = [...phoneHitsRef.current.filter(t => now - t <= PHONE_CONFIRM_WINDOW_MS), now];
+        phoneHitsRef.current = hits;
+        if (hits.length >= PHONE_CONFIRM_HITS && now - hits[0] >= PHONE_CONFIRM_SPAN_MS) {
+          triggerProctorFeedback('PHONE_DETECTED', 'A mobile phone was seen in the camera frame for several seconds. Please put it away.', {
+            confidence: 0.9,
+            metadata: { severity: 'high', readings: hits.length, overMs: now - hits[0] },
+          });
+        } else if (hits.length === 1) {
+          triggerProctorFeedback('PHONE_DETECTED', 'A phone-like object appeared briefly in the camera frame (not confirmed).', {
+            reviewOnly: 'unconfirmed',
+            silent: true,
+            confidence: 0.6,
+            metadata: { severity: 'medium', event: 'phone_unconfirmed' },
+          });
+        }
+      }
+      // Objects / AI behaviour narratives: review-only by policy (REVIEW_ONLY_TYPES).
+      if (Array.isArray(aiResult.anomalyObjects) && aiResult.anomalyObjects.length > 0) {
+        noteConditionActive('ANOMALY_OBJECT', now);
+        const labels = Array.from(new Set(aiResult.anomalyObjects.map(o => o.label))).join(', ');
+        triggerProctorFeedback('ANOMALY_OBJECT', `Unauthorized item detected in frame: ${labels}. Please remove it.`, {
+          confidence: Math.max(...aiResult.anomalyObjects.map(o => Number(o.score) || 0.6)),
+          metadata: { severity: 'medium', objects: aiResult.anomalyObjects },
+        });
+      }
+      // Identity. BEFORE: one mismatching reading → counted. NOW: ≥ IDENTITY_CONFIRM_HITS mismatching
+      // readings within IDENTITY_CONFIRM_WINDOW_MS (the AI already smooths over its own window).
+      if (aiResult.identityMatch === false && !faceRecognitionActiveRef.current
+          && now >= identityWarmUntilRef.current) {
+        noteConditionActive('IDENTITY_CHANGE', now);
+        const hits = [...identityHitsRef.current.filter(t => now - t <= IDENTITY_CONFIRM_WINDOW_MS), now];
+        identityHitsRef.current = hits;
+        if (hits.length >= IDENTITY_CONFIRM_HITS) {
+          triggerProctorFeedback('IDENTITY_CHANGE', 'The person on camera did not match the enrolled candidate across several readings.', {
+            confidence: 0.85,
+            metadata: { severity: 'high', readings: hits.length },
+          });
+        }
+      }
+      // v7 virtual-proctor pattern findings (repeated glances, talking alone, phone after
+      // look-down, extended absence). The server reasons over minutes of behaviour and
+      // already rate-limits per pattern — record each as evidence with its narrative.
+      if (Array.isArray(aiResult.violations)) {
+        for (const v of aiResult.violations) {
+          if (v?.type === 'SUSPICIOUS_BEHAVIOR' && v.description) {
+            triggerProctorFeedback('SUSPICIOUS_BEHAVIOR', v.description, {
+              confidence: Number(v.confidence) || 0.8,
+              metadata: (v.metadata as Record<string, any>) || { severity: 'medium' },
+            });
+          }
+        }
+      }
 
       // Surface live signals to the UI (only when they change, to avoid needless re-renders).
       const prevLive = proctorLiveRef.current;
@@ -2181,52 +2554,95 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
 
       // ── Proctor-timer decisions ────────────────────────────────────────────
       // Think of this as a human proctor's internal monologue:
-      //   "Face gone? Start a timer. Still gone after 10s? Write it up."
-      //   "Looking away? Start a timer. Still away after 9s? Write it up."
-      //   "Two people? Give it 2.5s to confirm it's not a shadow, then flag."
+      //   "Face gone? Is the camera even working? Start a timer. Still gone after 10s? Write it up."
+      //   "Clearly looking off the screen? Start a timer. Still away after ≥ 5 s? Write it up."
+      //   "Two people? Give it 3 s and several frames to confirm it's not a shadow, then flag."
 
       if (faceCount === 0) {
-        multiFaceStartRef.current = null;
-        gazeAwayStartRef.current  = null;
-        if (!faceAbsenceStartRef.current) faceAbsenceStartRef.current = now;
-        if ((now - faceAbsenceStartRef.current) >= FACE_ABSENT_GRACE_MS) {
-          triggerProctorFeedback('NO_FACE', 'No face detected. Please stay in front of the camera.', { confidence: 0.90 });
-          faceAbsenceStartRef.current = now; // reset; cooldown prevents immediate re-fire
+        multiFaceStartRef.current   = null;
+        multiFaceReadingsRef.current = 0;
+        gazeAwayStartRef.current    = null;
+        gazeAwayReadingsRef.current = 0;
+        const feedProblem = cameraFeedProblem(videoEl);
+        if (feedProblem) {
+          // Not an absence: the camera itself isn't giving a usable picture (unplugged/suspended,
+          // black or uniform frame). Recorded for review only — a device problem never counts.
+          faceAbsenceStartRef.current = null;
+          if (!blankFeedStartRef.current) blankFeedStartRef.current = now;
+          if ((now - blankFeedStartRef.current) >= FACE_ABSENT_GRACE_MS) {
+            triggerProctorFeedback('NO_FACE', feedProblem === 'blank'
+              ? 'The camera picture is blank or covered. Please check your camera.'
+              : 'The camera stopped sending a picture. Please check your camera.', {
+              reviewOnly: 'device',
+              metadata: { event: 'camera_feed_blank', feed: feedProblem },
+            });
+            blankFeedStartRef.current = now;
+          }
+        } else {
+          blankFeedStartRef.current = null;
+          noteConditionActive('NO_FACE', now);
+          if (!faceAbsenceStartRef.current) faceAbsenceStartRef.current = now;
+          if ((now - faceAbsenceStartRef.current) >= FACE_ABSENT_GRACE_MS) {
+            triggerProctorFeedback('NO_FACE', 'No face detected for over 10 seconds. Please stay in front of the camera.', { confidence: 0.90 });
+            faceAbsenceStartRef.current = now; // reset; cooldown prevents immediate re-fire
+          }
         }
 
       } else if (faceCount >= 2) {
         faceAbsenceStartRef.current = null;
+        blankFeedStartRef.current   = null;
         gazeAwayStartRef.current    = null;
-        if (!multiFaceStartRef.current) multiFaceStartRef.current = now;
-        if ((now - multiFaceStartRef.current) >= MULTI_FACE_GRACE_MS) {
-          triggerProctorFeedback('MULTIPLE_FACES', 'Multiple people detected in the camera frame.', { confidence: 0.92, metadata: { faceCount } });
+        gazeAwayReadingsRef.current = 0;
+        noteConditionActive('MULTIPLE_FACES', now);
+        if (!multiFaceStartRef.current) {
           multiFaceStartRef.current = now;
+          multiFaceReadingsRef.current = 0;
+        }
+        multiFaceReadingsRef.current += 1;
+        if ((now - multiFaceStartRef.current) >= MULTI_FACE_GRACE_MS && multiFaceReadingsRef.current >= MULTI_FACE_MIN_READINGS) {
+          triggerProctorFeedback('MULTIPLE_FACES', 'Another person was seen in the camera frame.', { confidence: 0.92, metadata: { faceCount, readings: multiFaceReadingsRef.current } });
+          multiFaceStartRef.current = now;
+          multiFaceReadingsRef.current = 0;
         }
 
       } else {
         // Single face — student present and accounted for
         faceAbsenceStartRef.current = null;
+        blankFeedStartRef.current   = null;
         multiFaceStartRef.current   = null;
+        multiFaceReadingsRef.current = 0;
 
+        // Gaze. `lookingAway` comes from the AI's head pose relative to THIS candidate's learned
+        // neutral pose: head yaw ≥ 0.60 off neutral (≈ a 35–40° turn — well past the edge of any
+        // screen the candidate is reading) or a steep look-down (pitch ≥ 0.28 below neutral — lap /
+        // desk, not the keyboard), held in ≥ 60 % of its last 5 frames. Eye movements alone never
+        // count, so reading across the screen can't trigger it. On top of that the page requires the
+        // look-away to be CONTINUOUS for GAZE_AWAY_GRACE_MS (exam setting, never below 5 s) and seen
+        // in at least GAZE_MIN_READINGS readings; one "looking back" reading within
+        // GAZE_AWAY_FLICKER_TOLERANCE_MS is tolerated as landmark jitter.
         if (gazeAway) {
+          noteConditionActive('GAZE_AWAY', now);
           gazeAwayLastSeenRef.current = now;
-          if (!gazeAwayStartRef.current) gazeAwayStartRef.current = now;
-          if ((now - gazeAwayStartRef.current) >= GAZE_AWAY_GRACE_MS) {
-            triggerProctorFeedback('GAZE_AWAY', 'Student appears to be looking away from the screen.', {
+          if (!gazeAwayStartRef.current) {
+            gazeAwayStartRef.current = now;
+            gazeAwayReadingsRef.current = 0;
+          }
+          gazeAwayReadingsRef.current += 1;
+          if ((now - gazeAwayStartRef.current) >= GAZE_AWAY_GRACE_MS && gazeAwayReadingsRef.current >= GAZE_MIN_READINGS) {
+            triggerProctorFeedback('GAZE_AWAY', `Looked away from the screen for more than ${Math.round(GAZE_AWAY_GRACE_MS / 1000)} seconds.`, {
               confidence: 0.84,
-              metadata: { headYaw },
+              metadata: { headYaw, headPitch, awayMs: now - gazeAwayStartRef.current, readings: gazeAwayReadingsRef.current },
             });
             gazeAwayStartRef.current = now;
+            gazeAwayReadingsRef.current = 0;
           }
         } else if (gazeAwayStartRef.current
                    && (now - gazeAwayLastSeenRef.current) >= GAZE_AWAY_FLICKER_TOLERANCE_MS) {
           // Only reset once "looking at screen" has itself been sustained for a moment — a single
           // noisy frame right at the yaw threshold no longer wipes out genuine sustained look-away.
           gazeAwayStartRef.current = null;
+          gazeAwayReadingsRef.current = 0;
         }
-
-        // Identity continuity is handled by the Python AI (every 4th frame, above).
-        // Removed redundant BlazeFace second-call here — it was running detection twice per tick.
       }
     } finally {
       tickRunning = false;
@@ -2740,44 +3156,134 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       return () => window.removeEventListener("beforeunload", handleBeforeUnload);
     }
 
-    const handleVisibilityChange = () => {
-      // Never flag while a browser permission/screen-picker dialog is open, or during the
-      // warm-up / screen-share-bar grace window.
-      if (permissionDialogOpenRef.current) return;
-      if (Date.now() < tabViolationGraceUntilRef.current) return;
-      if (document.hidden) {
-        // Re-confirm the tab is still hidden a moment later. The screen-share indicator bar
-        // and its "Hide" toggle can flip visibility for a single tick; a real tab switch stays
-        // hidden. Only genuinely-hidden tabs are written up.
-        window.setTimeout(() => {
-          if (permissionDialogOpenRef.current) return;
-          if (Date.now() < tabViolationGraceUntilRef.current) return;
-          if (!document.hidden) return;
-          triggerProctorFeedback('TAB_SWITCH', 'Exam window hidden. Incident logged.');
-        }, 600);
+    // ── Leaving the exam window (TAB_SWITCH) ─────────────────────────────────────────────────────
+    // BEFORE: hidden for 600 ms → counted; window blur still unfocused after 1.2 s → counted.
+    //   Clicking Chrome's "…is sharing your screen · Stop sharing · Hide" bar blurs the page, and
+    //   focus often does not come back until the candidate clicks inside the exam again — so simply
+    //   clicking "Hide" and reading on was written up as a tab switch.
+    // NOW (one away period = at most one counted incident, with its duration recorded on return):
+    //   • document hidden (real tab/app switch): counted once it stays hidden ≥ HIDDEN_CONFIRM_MS;
+    //     a shorter hide is kept for review only (not counted).
+    //   • window blur with the exam still visible (browser UI such as the share bar, another
+    //     window): NOT a violation unless focus stays away — with no mouse activity over the exam —
+    //     for BLUR_GRACE_MS (BLUR_GRACE_FULLSCREEN_MS while the exam is still fullscreen, where the
+    //     exam itself fills the screen). A nudge asks the candidate to click back in first.
+    const inGrace = () => permissionDialogOpenRef.current || Date.now() < tabViolationGraceUntilRef.current;
+    let blurPoll: number | null = null;
+    const stopBlurPoll = () => {
+      if (blurPoll !== null) {
+        window.clearInterval(blurPoll);
+        blurPoll = null;
       }
     };
 
-    const handleBlur = () => {
+    const endAway = () => {
+      const a = awayRef.current;
+      if (!a) return;
+      awayRef.current = null;
+      stopBlurPoll();
+      const awayMs = Date.now() - a.since;
+      if (a.incidentId) {
+        // Close the incident with its duration (shown on the admin screens).
+        triggerProctorFeedback('TAB_SWITCH', `Returned to the exam after ${formatAwayDuration(awayMs)}.`, {
+          continuation: { incidentId: a.incidentId, startedAt: a.since },
+          metadata: { event: a.kind === 'hidden' ? 'tab_hidden' : 'window_blur', awayMs },
+        });
+      } else if (!a.confirmed && a.kind === 'hidden' && awayMs >= HIDDEN_BRIEF_RECORD_MS && a.frames && !finishOnceRef.current) {
+        triggerProctorFeedback('TAB_SWITCH', `The exam tab was hidden for ${formatAwayDuration(awayMs)} — under the ${HIDDEN_CONFIRM_MS / 1000} s threshold, not counted.`, {
+          reviewOnly: 'brief',
+          silent: true,
+          frames: a.frames,
+          metadata: { event: 'tab_hidden_brief', awayMs },
+        });
+        a.frames = null;
+      }
+      if (a.frames) void a.frames.then(releaseEvidenceFrames);
+    };
+
+    const handleVisibilityChange = () => {
+      if (!document.hidden) {
+        if (awayRef.current?.kind === 'hidden') {
+          endAway();
+          // Visible again but focus still elsewhere (rare): keep watching it as a blur.
+          if (!document.hasFocus()) handleBlur();
+        }
+        return;
+      }
       // Never flag while a browser permission/screen-picker dialog is open, or during the
       // warm-up / screen-share-bar grace window.
-      if (permissionDialogOpenRef.current) return;
-      if (Date.now() < tabViolationGraceUntilRef.current) return;
-      // A tab switch raises both `visibilitychange` (document.hidden) and `blur`; let the
-      // visibility handler own that case so it is only logged once. A blur while the document
-      // is still visible means focus moved to another application (alt-tab / second screen),
-      // which `visibilitychange` cannot catch — log that distinctly.
-      if (document.hidden) return;
-      // Defer and require the window to STAY unfocused. Clicking the screen-share bar's "Hide"
-      // button (or other transient browser-chrome surfaces) blurs the tab for a fraction of a
-      // second and returns focus immediately — that must not count. A genuine switch to another
-      // application keeps focus away well beyond this window.
+      if (inGrace()) return;
+      const now = Date.now();
+      let a = awayRef.current;
+      if (a && a.kind === 'blur' && !a.confirmed) {
+        // A blur that turned into a real hide: same away period, now judged as a tab/app switch.
+        stopBlurPoll();
+        a.kind = 'hidden';
+        if (a.frames) void a.frames.then(releaseEvidenceFrames);
+        a.frames = grabEvidenceNow();
+      } else if (!a) {
+        // Grab the screen NOW — it shows what the candidate switched to.
+        a = { kind: 'hidden', since: now, lastActivity: now, frames: grabEvidenceNow(), incidentId: null, confirmed: false, nudged: false };
+        awayRef.current = a;
+      } else {
+        return; // this away period was already counted
+      }
+      const token = a;
       window.setTimeout(() => {
-        if (permissionDialogOpenRef.current) return;
-        if (Date.now() < tabViolationGraceUntilRef.current) return;
-        if (document.hidden || document.hasFocus()) return;
-        triggerProctorFeedback('TAB_SWITCH', 'Window focus left the exam (possible switch to another app).');
-      }, 1200);
+        if (awayRef.current !== token || token.confirmed) return;
+        if (!document.hidden || inGrace()) return;
+        token.confirmed = true;
+        token.incidentId = triggerProctorFeedback('TAB_SWITCH', 'Switched away from the exam (the exam tab was hidden).', {
+          frames: token.frames ?? undefined,
+          reviewOnly: deviceRecoveryRef.current ? 'during_recovery' : undefined,
+          metadata: { event: 'tab_hidden', confirmAfterMs: HIDDEN_CONFIRM_MS },
+        });
+        token.frames = null; // handed over (or released when dropped)
+      }, HIDDEN_CONFIRM_MS);
+    };
+
+    function handleBlur() {
+      if (inGrace()) return;
+      // A tab switch raises both `visibilitychange` and `blur`; the visibility handler owns that.
+      if (document.hidden) return;
+      if (awayRef.current) return;
+      const now = Date.now();
+      const a: NonNullable<typeof awayRef.current> = { kind: 'blur', since: now, lastActivity: now, frames: null, incidentId: null, confirmed: false, nudged: false };
+      awayRef.current = a;
+      stopBlurPoll();
+      blurPoll = window.setInterval(() => {
+        const cur = awayRef.current;
+        if (cur !== a) { stopBlurPoll(); return; }
+        if (document.hasFocus()) { endAway(); return; }
+        if (document.hidden || cur.kind !== 'blur' || cur.confirmed) return;
+        const t = Date.now();
+        // The share bar / a permission prompt: browser chrome, not the candidate — restart the clock.
+        if (inGrace()) { cur.lastActivity = t; return; }
+        const idle = t - cur.lastActivity;
+        const fullscreenIntact = fullscreenEnforced && !!document.fullscreenElement;
+        const grace = fullscreenIntact ? BLUR_GRACE_FULLSCREEN_MS : BLUR_GRACE_MS;
+        if (!cur.nudged && idle >= BLUR_NUDGE_MS) {
+          cur.nudged = true;
+          showStudentNotice('The exam window is not in focus. Click anywhere inside the exam to continue.');
+        }
+        if (idle >= grace) {
+          cur.confirmed = true;
+          cur.incidentId = triggerProctorFeedback('TAB_SWITCH', `Focus stayed on another window or app for more than ${Math.round(grace / 1000)} seconds.`, {
+            reviewOnly: deviceRecoveryRef.current ? 'during_recovery' : undefined,
+            metadata: { event: 'window_blur', graceMs: grace, fullscreenIntact },
+          });
+        }
+      }, 500);
+    }
+
+    const handleFocus = () => {
+      if (awayRef.current && !document.hidden) endAway();
+    };
+    // Mouse movement over the exam while the window is unfocused means the candidate is still on
+    // the exam (e.g. after clicking the share bar's "Hide"): the blur clock restarts.
+    const handlePointerActivity = () => {
+      const a = awayRef.current;
+      if (a && a.kind === 'blur' && !a.confirmed && !document.hidden) a.lastActivity = Date.now();
     };
 
     const preventContext = (e: Event) => {
@@ -2818,6 +3324,10 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
 
     document.addEventListener("visibilitychange", handleVisibilityChange);
     window.addEventListener("blur", handleBlur);
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("mousemove", handlePointerActivity, { passive: true });
+    document.addEventListener("wheel", handlePointerActivity, { passive: true });
+    document.addEventListener("pointerdown", handlePointerActivity, { passive: true });
     document.addEventListener("contextmenu", preventContext);
     document.addEventListener("copy", preventClipboard);
     document.addEventListener("paste", preventClipboard);
@@ -2828,6 +3338,13 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     return () => {
       document.removeEventListener("visibilitychange", handleVisibilityChange);
       window.removeEventListener("blur", handleBlur);
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("mousemove", handlePointerActivity);
+      document.removeEventListener("wheel", handlePointerActivity);
+      document.removeEventListener("pointerdown", handlePointerActivity);
+      stopBlurPoll();
+      if (awayRef.current?.frames) void awayRef.current.frames.then(releaseEvidenceFrames);
+      awayRef.current = null;
       document.removeEventListener("contextmenu", preventContext);
       document.removeEventListener("copy", preventClipboard);
       document.removeEventListener("paste", preventClipboard);
@@ -2991,12 +3508,49 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     triggerCategory: trigger?.category,
   });
 
-  const queueViolationTermination = (category: ViolationCategory, type: ViolationLog['type'], limit: number) => {
+  // ── Incident-based counting ────────────────────────────────────────────────────────────────────
+  // What ends an attempt automatically is the NUMBER OF COUNTED INCIDENTS per category reaching the
+  // exam's limit — never a single frame, glitch or browser quirk:
+  //   • An incident is one continuous problem. Detector re-hits while it lasts (NO_FACE every 10 s,
+  //     voice every few seconds, …) are recorded as evidence with countsTowardLimit=false; only the
+  //     hit that OPENS the incident counts. It closes once the condition is clear for
+  //     INCIDENT_CLEAR_MS (detectors call noteConditionActive on every positive reading).
+  //   • Review-only events never count: device problems (camera/mic unplugged, screen sharing
+  //     stopped, blank camera picture), brief/unconfirmed readings, and REVIEW_ONLY_TYPES.
+  //   • Every counted incident in a limited category shows the candidate an explicit
+  //     "Warning N of M — K more will end your exam" card; the limit is effectiveLimit() (≥ 2), so a
+  //     termination is always preceded by at least one warning.
+  //   • The server (sessions.php) applies the same rule when it re-checks limits on submit.
+  const noteConditionActive = (type: ViolationLog['type'], now: number = Date.now()) => {
+    const open = incidentsRef.current[type];
+    if (!open) return;
+    if (now - open.lastActiveAt > (INCIDENT_CLEAR_MS[type] ?? 0)) {
+      delete incidentsRef.current[type]; // clear for long enough: the next detection is a new incident
+      return;
+    }
+    open.lastActiveAt = now;
+  };
+
+  // Camera + shared screen sources for the combined evidence image.
+  const evidenceSources = () => {
+    const screenTrack = screenStreamRef.current?.getVideoTracks()[0] ?? null;
+    const screenLive = !!screenTrack && screenTrack.readyState === 'live';
+    return {
+      cameraTrack: streamRef.current?.getVideoTracks()[0] ?? null,
+      cameraVideo: getProctorVideo(),
+      screenTrack: screenLive ? screenTrack : null,
+      screenVideo: screenLive ? (compositorVideosRef.current?.base ?? null) : null,
+    };
+  };
+  const grabEvidenceNow = (): Promise<EvidenceFrames> => grabEvidenceFrames(evidenceSources());
+
+  const queueViolationTermination = (category: ViolationCategory, type: ViolationLog['type'], limit: number, count: number) => {
     // "Throw out on violations" is off for this exam (or it isn't proctored): limits only flag it.
     if (!isProctored || !autoTerminateOnLimit) return;
     if (terminationQueuedRef.current) return;
     terminationQueuedRef.current = true;
     tabSwitchLockedRef.current = true;
+    setLimitWarning(null);
     if (feedbackTimeoutRef.current) clearTimeout(feedbackTimeoutRef.current);
     const label = category === 'tabSwitch'
       ? 'Tab switch'
@@ -3007,7 +3561,8 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           : category === 'microphone'
             ? 'Microphone'
             : 'Camera';
-    const reason = `${label} violation limit reached (${limit}). Exam terminated.`;
+    const warned = Math.max(0, count - 1);
+    const reason = `${label} violation limit reached (${count} of ${limit}) after ${warned} warning${warned === 1 ? '' : 's'}. Exam terminated.`;
     // With alerts hidden the candidate gets no toast here; the "Ending your exam…" overlay and the
     // final termination screen (which carries this reason) still tell them the attempt ended.
     if (showViolationAlerts) {
@@ -3016,40 +3571,97 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       setFeedbackBanner(prev => ({ ...prev, show: false }));
     }
     window.setTimeout(() => {
-      handleFinish({
-        terminated: true,
-        terminationReason: reason,
-        triggerCategory: category,
-        triggerType: type,
-      });
+      void (async () => {
+        // Land the evidence of the incident that hit the limit before the attempt is handed off.
+        await settleWithin(Promise.allSettled(Array.from(pendingEvidenceRef.current)), 2500);
+        handleFinish({
+          terminated: true,
+          terminationReason: reason,
+          triggerCategory: category,
+          triggerType: type,
+        });
+      })();
     }, 800);
   };
 
+  type TriggerOptions = {
+    bypassActive?: boolean;
+    confidence?: number;
+    metadata?: Record<string, any>;
+    /** Evidence only: never counts toward a limit, never shows a limit warning. */
+    reviewOnly?: ReviewReason;
+    /** Closing entry of an already-recorded incident ("returned after 47 s"): no cooldown/count/toast. */
+    continuation?: { incidentId: string; startedAt: number };
+    /** Frames grabbed at the moment the event began (tab switch / fullscreen exit confirmed later). */
+    frames?: Promise<EvidenceFrames>;
+    /** Record without any candidate toast. */
+    silent?: boolean;
+  };
+
+  /**
+   * Record a proctoring event. Returns the incident id it was filed under (null when dropped by a
+   * cooldown / not armed), so a caller can later attach the incident's closing entry.
+   */
   const triggerProctorFeedback = (
     type: ViolationLog['type'],
     description: string,
-    options?: { bypassActive?: boolean; confidence?: number; metadata?: Record<string, any> }
-  ) => {
+    options?: TriggerOptions
+  ): string | null => {
     // An UNPROCTORED exam records no violation of any kind — not even a bypassActive one.
-    if (!isProctored) return;
-    if (!options?.bypassActive && !proctoringArmedRef.current) return;
+    if (!isProctored) {
+      if (options?.frames) void options.frames.then(releaseEvidenceFrames);
+      return null;
+    }
+    if (!options?.bypassActive && !proctoringArmedRef.current) {
+      if (options?.frames) void options.frames.then(releaseEvidenceFrames);
+      return null;
+    }
     const now = Date.now();
-    // Per-type cooldowns. Low-signal "human" events (gaze, audio) re-fire slowly so an honest
-    // student is never spammed; high-signal events (copy/paste, tab switch) re-fire promptly.
-    const cooldown =
-      type === 'COPY_PASTE'      ? 1000  :
-      type === 'TAB_SWITCH'      ? 4000  :
-      type === 'AUDIO_DETECTED'  ? 14000 :
-      type === 'NO_FACE'         ? 10000 :
-      type === 'MULTIPLE_FACES'  ? 8000  :
-      type === 'GAZE_AWAY'       ? 8000  :  // re-fire on sustained look-away, still slow enough not to spam a brief glance
-      type === 'ANOMALY_OBJECT'  ? 15000 :
-      type === 'PHONE_DETECTED'  ? 10000 :
-      type === 'SUSPICIOUS_BEHAVIOR' ? 20000 : // server patterns already have a 45s cooldown
-      5000;
-    const lastForType = lastViolationTimeByType.current[type] ?? 0;
-    if (now - lastForType < cooldown) return;
-    lastViolationTimeByType.current[type] = now;
+    const continuation = options?.continuation ?? null;
+    const reviewReason: ReviewReason | null = continuation ? null : (options?.reviewOnly ?? REVIEW_ONLY_TYPES[type] ?? null);
+    const incidentKey = reviewReason ? `${type}:${reviewReason}` : type;
+
+    let incident: { id: string; startedAt: number; lastActiveAt: number; events: number; lastEvidenceAt: number };
+    let isNewIncident = false;
+    if (continuation) {
+      incident = { id: continuation.incidentId, startedAt: continuation.startedAt, lastActiveAt: now, events: 2, lastEvidenceAt: now };
+    } else {
+      // Per-type cooldowns. Low-signal "human" events (gaze, audio) re-fire slowly so an honest
+      // student is never spammed; high-signal events (copy/paste, tab switch) re-fire promptly.
+      const cooldown =
+        type === 'COPY_PASTE'      ? 1000  :
+        type === 'TAB_SWITCH'      ? 4000  :
+        type === 'AUDIO_DETECTED'  ? 14000 :
+        type === 'NO_FACE'         ? 10000 :
+        type === 'MULTIPLE_FACES'  ? 8000  :
+        type === 'GAZE_AWAY'       ? 8000  :  // re-fire on sustained look-away, still slow enough not to spam a brief glance
+        type === 'ANOMALY_OBJECT'  ? 15000 :
+        type === 'PHONE_DETECTED'  ? 10000 :
+        type === 'SUSPICIOUS_BEHAVIOR' ? 20000 : // server patterns already have a 45s cooldown
+        5000;
+      const lastForKey = lastViolationTimeByType.current[incidentKey] ?? 0;
+      if (now - lastForKey < cooldown) {
+        if (options?.frames) void options.frames.then(releaseEvidenceFrames);
+        return null;
+      }
+      lastViolationTimeByType.current[incidentKey] = now;
+      const open = incidentsRef.current[incidentKey];
+      if (open && now - open.lastActiveAt <= (INCIDENT_CLEAR_MS[type] ?? 0)) {
+        incident = open;
+      } else {
+        isNewIncident = true;
+        incident = {
+          id: `${type}-${now.toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+          startedAt: now,
+          lastActiveAt: now,
+          events: 0,
+          lastEvidenceAt: 0,
+        };
+        incidentsRef.current[incidentKey] = incident;
+      }
+      incident.lastActiveAt = now;
+      incident.events += 1;
+    }
     lastPushedViolationRef.current = type; // surfaced on the proctor live wall
 
     // Severity lets reviewers focus: HIGH = clear integrity breach, MEDIUM = needs a look,
@@ -3062,13 +3674,49 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           ? 'low'
           : 'medium');
 
-    const evidenceImage = captureSnapshot();
+    // Count it — only the opening hit of a non-review incident.
+    const counts = !continuation && isNewIncident && !reviewReason;
+    let warning: { count: number; limit: number } | null = null;
+    let terminate: { category: ViolationCategory; limit: number; count: number } | null = null;
+    if (counts) {
+      violationTypeCountsRef.current[type] = (violationTypeCountsRef.current[type] || 0) + 1;
+      for (const category of violationCategoriesByType[type] || []) {
+        const nextCount = (violationCategoryCountsRef.current[category] || 0) + 1;
+        violationCategoryCountsRef.current[category] = nextCount;
+        if (category === 'tabSwitch') {
+          setTabSwitchCount(nextCount);
+        }
+        const limit = effectiveLimit(categoryLimits[category]);
+        // autoTerminate off: the limit is still counted (and reported in the summary) but never
+        // ends the attempt — the candidate simply continues.
+        if (autoTerminateOnLimit && limit > 0) {
+          warning = { count: Math.min(nextCount, limit), limit };
+          if (nextCount >= limit && !terminate) terminate = { category, limit, count: nextCount };
+        }
+      }
+    }
+
+    const metadata: Record<string, any> = {
+      ...(options?.metadata || {}),
+      severity,
+      incidentId: incident.id,
+      incidentStartedAt: incident.startedAt,
+      incidentElapsedMs: now - incident.startedAt,
+      incidentEvent: incident.events,
+      countsTowardLimit: counts,
+      ...(reviewReason ? { reviewReason } : {}),
+      ...(warning ? { warning } : {}),
+      ...(continuation ? { phase: 'end' } : {}),
+    };
+
     const newViolation: ViolationLog = {
       timestamp: now,
       type,
       description,
-      snapshot: evidenceImage,
-      category: type === 'SUSPICIOUS_BEHAVIOR'
+      category: metadata.event === 'camera_disconnected' || metadata.event === 'microphone_disconnected'
+        || metadata.event === 'screen_share_stopped' || metadata.event === 'camera_feed_blank'
+        ? 'device'
+        : type === 'SUSPICIOUS_BEHAVIOR'
         ? 'behavior'
         : violationCategoriesByType[type]?.[0] === 'microphone'
           ? 'microphone'
@@ -3080,35 +3728,82 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
                 ? 'browser'
                 : 'camera',
       confidence: options?.confidence,
-      metadata: { ...(options?.metadata || {}), severity },
+      metadata,
     };
-    setViolations(prev => [...prev, newViolation]);
-    violationTypeCountsRef.current[type] = (violationTypeCountsRef.current[type] || 0) + 1;
-    const categories = violationCategoriesByType[type] || [];
-    categories.forEach(category => {
-      const nextCount = (violationCategoryCountsRef.current[category] || 0) + 1;
-      violationCategoryCountsRef.current[category] = nextCount;
-      if (category === 'tabSwitch') {
-        setTabSwitchCount(nextCount);
+
+    // Combined camera + screen evidence: always for a new incident (or frames handed in from the
+    // moment the event began), refreshed at most once a minute while an incident continues.
+    let framesPromise: Promise<EvidenceFrames> | null = options?.frames ?? null;
+    if (!framesPromise && !continuation && (isNewIncident || now - incident.lastEvidenceAt >= EVIDENCE_REFRESH_MS)) {
+      framesPromise = grabEvidenceNow();
+    }
+    if (framesPromise && !continuation) incident.lastEvidenceAt = now;
+    const focus: EvidenceFocus = SCREEN_FOCUS_TYPES.has(type) || metadata.event === 'screen_share_stopped' ? 'screen' : 'camera';
+    const caption = {
+      title: violationDisplayLabel(type, metadata),
+      detail: terminate
+        ? `Limit reached (${terminate.count} of ${terminate.limit}) — exam ended`
+        : warning
+          ? `Warning ${warning.count} of ${warning.limit}`
+          : counts
+            ? 'Counted'
+            : continuation
+              ? 'Incident ended'
+              : 'For review — not counted',
+      at: now,
+      candidate: `${student.fullName || student.id} (${student.registrationId || student.id})`,
+    };
+    const job = (async () => {
+      if (framesPromise) {
+        const frames = await settleWithin(framesPromise, 2500);
+        const image = frames ? composeEvidence(frames, focus, caption) : undefined;
+        const snapshot = image ?? captureSnapshot();
+        if (snapshot) {
+          newViolation.snapshot = snapshot;
+          metadata.evidence = image ? 'combined-v1' : 'camera';
+        }
       }
-      const limit = categoryLimits[category];
-      // autoTerminate off: the limit is still counted (and reported in the summary) but never
-      // ends the attempt — the candidate simply continues.
-      if (autoTerminateOnLimit && limit > 0 && nextCount >= limit) {
-        queueViolationTermination(category, type, limit);
-      }
-    });
-    // Recorded and sent exactly the same whether or not the candidate is shown an alert.
-    deliverViolation({ examId: exam.id, studentId: student.id, sessionId: sessionId ?? null, violation: newViolation });
-    if (terminationQueuedRef.current) return;
+      // Update the ref directly too: a termination reads violationsRef right after this settles,
+      // before React has re-rendered.
+      violationsRef.current = [...violationsRef.current, newViolation];
+      setViolations(violationsRef.current);
+      // Recorded and sent exactly the same whether or not the candidate is shown an alert.
+      deliverViolation({ examId: exam.id, studentId: student.id, sessionId: sessionId ?? null, violation: newViolation });
+    })().catch(err => console.error('Failed to record proctoring event:', err));
+    pendingEvidenceRef.current.add(job);
+    void job.finally(() => { pendingEvidenceRef.current.delete(job); });
+
+    if (terminate) {
+      queueViolationTermination(terminate.category, type, terminate.limit, terminate.count);
+    }
+    if (terminationQueuedRef.current) return incident.id;
+
+    // A counted incident in a limited category: the explicit warning, shown even when the exam
+    // hides routine alerts — nobody is ended automatically without having been told first.
+    if (warning) {
+      const category = (violationCategoriesByType[type] || [])[0] || 'camera';
+      const remaining = Math.max(0, warning.limit - warning.count);
+      if (feedbackTimeoutRef.current) clearTimeout(feedbackTimeoutRef.current);
+      setFeedbackBanner(prev => ({ ...prev, show: false }));
+      setLimitWarning({
+        title: remaining <= 1 ? `Final warning (${warning.count} of ${warning.limit})` : `Warning ${warning.count} of ${warning.limit}`,
+        what: violationDisplayLabel(type, metadata),
+        detail: description,
+        count: warning.count,
+        limit: warning.limit,
+        category,
+      });
+      return incident.id;
+    }
+    if (continuation || options?.silent) return incident.id;
     // "Show alerts" off: silent recording — no toast for the candidate.
-    if (!showViolationAlerts) return;
+    if (!showViolationAlerts) return incident.id;
 
     if (feedbackTimeoutRef.current) clearTimeout(feedbackTimeoutRef.current);
 
-    // The stored description stays as-is (it's the evidence text). When the exam won't end on
-    // violations, the toast adds neutral "recorded" copy so it never reads as a threat.
-    const toastMsg = autoTerminateOnLimit || /logged|recorded/i.test(description)
+    // The stored description stays as-is (it's the evidence text). When the event can't end the
+    // exam, the toast adds neutral "recorded" copy so it never reads as a threat.
+    const toastMsg = (autoTerminateOnLimit && counts) || /logged|recorded/i.test(description)
       ? description
       : `${description} This has been recorded.`;
     setFeedbackBanner({ show: true, msg: toastMsg, type: type === 'COPY_PASTE' ? 'error' : 'warning' });
@@ -3116,7 +3811,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     feedbackTimeoutRef.current = setTimeout(() => {
         setFeedbackBanner(prev => ({ ...prev, show: false }));
     }, 4000);
-
+    return incident.id;
   };
 
   const showStudentNotice = (message: string) => {
@@ -3730,12 +4425,49 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         />
       )}
 
+      {permissionStatus === 'granted' && screenShareLost && !streamLost && (
+        // Opaque: the questions stay hidden while the exam is paused.
+        <div className="fixed inset-0 z-[200] bg-slate-900/90 backdrop-blur-md flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-reshare-title">
+          <div className="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
+            <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center">
+              <Monitor size={24} />
+            </div>
+            <h2 id="pg-reshare-title" className="text-2xl font-bold text-slate-900">Screen sharing stopped</h2>
+            <p className="text-slate-600 mt-2 text-sm">
+              Your screen is no longer being shared (for example, &ldquo;Stop sharing&rdquo; was clicked on the browser&rsquo;s sharing bar).
+              Your exam is <strong>paused</strong> and the timer is stopped. This is <strong>not</strong> counted as a violation.
+            </p>
+            <p className="text-slate-600 mt-2 text-sm">Share your <strong>entire screen</strong> again to continue: select &lsquo;Entire screen&rsquo;, click your screen, then click Share.</p>
+            {reshareError && (
+              <p className="mt-3 text-sm text-[#c0492c] font-medium">{reshareError}</p>
+            )}
+            <div className="mt-6 space-y-3">
+              <button
+                type="button"
+                onClick={() => { void handleReshareScreen(); }}
+                disabled={reshareBusy}
+                className="w-full py-3 bg-[var(--lsc-primary)] text-white rounded-lg hover:bg-[var(--lsc-primary-700)] font-semibold disabled:opacity-60 disabled:cursor-not-allowed"
+              >
+                {reshareBusy ? 'Waiting for you to choose a screen…' : reshareError ? 'Share again' : 'Share entire screen again'}
+              </button>
+              <p className="text-xs text-slate-400">
+                Tip: to get the sharing bar out of the way, use its &ldquo;Hide&rdquo; button — not &ldquo;Stop sharing&rdquo;. Clicking &ldquo;Hide&rdquo; is never counted against you.
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
       {permissionStatus === 'granted' && streamLost && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/40 flex items-center justify-center p-4">
-          <div className="bg-white/95 backdrop-blur rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
+        // Opaque: the questions stay hidden while the exam is paused.
+        <div className="fixed inset-0 z-[200] bg-slate-900/90 backdrop-blur-md flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
             <h2 className="text-2xl font-bold text-slate-900">Recording Interrupted</h2>
             <p className="text-slate-600 mt-2">
               Your camera, microphone, or screen share was disconnected. All recordings are compulsory — please reconnect all devices and refresh the page.
+            </p>
+            <p className="text-slate-500 mt-2 text-sm">
+              This is not counted as a violation. Your answers are saved and the exam timer is paused.
             </p>
             <div className="mt-6 space-y-3">
               <button
@@ -3865,6 +4597,37 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
             <p className="text-slate-600 mt-2 text-sm">
               {recordingEnabled ? 'Saving your answers and finishing the recording.' : 'Saving your answers.'} Please keep this window open — this can take a few seconds.
             </p>
+          </div>
+        </div>
+      )}
+
+      {/* --- Violation-limit warning ---
+          Shown for every counted incident in a category that has a limit (even when routine alerts
+          are hidden), so an automatic termination is never the first the candidate hears of it.
+          Does not pause the exam clock. */}
+      {limitWarning && !finishPhase && (
+        <div className="fixed inset-0 z-[235] bg-slate-900/50 flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-limit-warning-title">
+          <div className="bg-white rounded-2xl shadow-2xl p-6 sm:p-8 max-w-md w-full border-2 border-amber-300 text-center">
+            <div className="w-12 h-12 mx-auto mb-3 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center">
+              <AlertTriangle size={24} />
+            </div>
+            <h2 id="pg-limit-warning-title" className="text-xl sm:text-2xl font-bold text-slate-900">{limitWarning.title}</h2>
+            <p className="mt-2 text-sm font-semibold text-slate-800">{limitWarning.what}</p>
+            <p className="mt-1 text-sm text-slate-600">{limitWarning.detail}</p>
+            <p className="mt-4 text-sm text-amber-900 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+              {limitWarning.limit - limitWarning.count <= 1
+                ? <>One more incident of {CATEGORY_WARNING_LABEL[limitWarning.category]} will <strong>end your exam automatically</strong>.</>
+                : <>{limitWarning.limit - limitWarning.count} more incidents of {CATEGORY_WARNING_LABEL[limitWarning.category]} will <strong>end your exam automatically</strong>.</>}
+            </p>
+            <p className="mt-2 text-xs text-slate-400">This incident has been recorded with a screenshot for the proctor to review.</p>
+            <button
+              type="button"
+              autoFocus
+              onClick={() => setLimitWarning(null)}
+              className="mt-6 w-full py-3 bg-slate-900 text-white rounded-lg hover:bg-slate-950 font-semibold"
+            >
+              I understand — continue the exam
+            </button>
           </div>
         </div>
       )}
@@ -4200,8 +4963,8 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
             {isProctored && showViolationAlerts && (
               <div className="mt-2 flex items-center justify-between text-xs p-2 rounded bg-white border border-slate-200">
                 <span className="text-slate-500">Alerts this session</span>
-                <span className={`font-bold px-1.5 py-0.5 rounded ${violations.length > 0 ? 'text-rose-600 bg-rose-500/10' : 'text-teal-600 bg-teal-500/10'}`}>
-                  {violations.length}
+                <span className={`font-bold px-1.5 py-0.5 rounded ${visibleIncidentCount > 0 ? 'text-rose-600 bg-rose-500/10' : 'text-teal-600 bg-teal-500/10'}`}>
+                  {visibleIncidentCount}
                 </span>
               </div>
             )}

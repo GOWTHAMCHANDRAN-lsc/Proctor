@@ -237,6 +237,19 @@ if ($method === 'POST') {
                 if ($ended && ($ended['status'] ?? '') === 'TERMINATED') {
                     $block = ['id' => 0, 'created_at' => $ended['start_time']];
                 }
+                // A candidate who never started and arrived after the exam's late-entry cut-off
+                // (sessions.php start: LATE_ENTRY_CLOSED) may ask too; a GRANTED request filed since
+                // the exam's start time lets them in (late_entry_override()).
+                if (!$block && !$ended) {
+                    $lateEntry = exam_late_entry_state($pdo, $examId, $companyId);
+                    if ($lateEntry !== null && $lateEntry['closed']) {
+                        $block = ['id' => 0, 'created_at' => $lateEntry['startTime']];
+                        if ($reason === '') {
+                            $reason = 'Late entry: arrived after entry closed at '
+                                . exam_late_entry_clock($lateEntry['cutoff'], $lateEntry['timezone']) . '.';
+                        }
+                    }
+                }
             }
             if (!$block) {
                 json_response(['error' => 'NOT_BLOCKED', 'message' => 'No blocked attempt found for this exam.'], 400);

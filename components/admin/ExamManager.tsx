@@ -16,7 +16,7 @@ import { buildQuestionCsvTemplate, parseCsvLine, parseQuestionCsv } from '../../
 import {
   EXAM_TIMEZONES, DEFAULT_EXAM_TIMEZONE, resolveExamTimezone,
   epochToZonedInput, zonedInputToEpoch,
-  formatScheduleShort,
+  formatScheduleShort, formatTimeInZone, formatDateTimeInZone, timezoneName,
 } from '../../services/timezone';
 import { buildExamEmailContent, resolveExamMailTemplate, DEFAULT_INVITE_MESSAGE, DEFAULT_REMINDER_MESSAGE } from '../../services/examEmail';
 import type { ExamMailAttachment, ExamMailTemplate } from '../../types';
@@ -112,6 +112,18 @@ const csvCell = (value: unknown) => `"${String(value ?? '').replace(/"/g, '""')}
 // error boundary above this screen, so a NaN/undefined instant would blank the whole admin panel.
 const zonedInputValue = (epoch: number | undefined, tz: string): string =>
   typeof epoch === 'number' && Number.isFinite(epoch) ? epochToZonedInput(epoch, tz) : '';
+
+// Late entry window: the grace period after the start time in which a candidate may still begin
+// (same 1–240 range and default the server enforces in api/_bootstrap.php).
+const LATE_ENTRY_DEFAULT_MINUTES = 10;
+const LATE_ENTRY_MIN_MINUTES = 1;
+const LATE_ENTRY_MAX_MINUTES = 240;
+const clampLateEntryMinutes = (raw: unknown): number => {
+  if (raw === null || raw === undefined || raw === '') return LATE_ENTRY_DEFAULT_MINUTES;
+  const n = Math.trunc(Number(raw));
+  if (!Number.isFinite(n)) return LATE_ENTRY_DEFAULT_MINUTES;
+  return Math.min(LATE_ENTRY_MAX_MINUTES, Math.max(LATE_ENTRY_MIN_MINUTES, n));
+};
 
 const getAdminCompanyId = () => {
   if (typeof window === 'undefined') return 1;
@@ -246,6 +258,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       certificateEnabled: false,
       feedbackEnabled: true,
       endAtExamClose: false,
+      lateEntryEnabled: false,
+      lateEntryMinutes: LATE_ENTRY_DEFAULT_MINUTES,
       reconnectLimit: d.reconnectLimit,
       passPercent: d.passPercent,
       proctoringConfig: {
@@ -1237,6 +1251,13 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         alert("Duration must be a whole number of minutes (at least 1).");
         return;
     }
+    if (newExam.lateEntryEnabled) {
+        const lateNum = Number(newExam.lateEntryMinutes);
+        if (!Number.isInteger(lateNum) || lateNum < LATE_ENTRY_MIN_MINUTES || lateNum > LATE_ENTRY_MAX_MINUTES) {
+            alert(`Late entry grace period must be a whole number of minutes between ${LATE_ENTRY_MIN_MINUTES} and ${LATE_ENTRY_MAX_MINUTES}.`);
+            return;
+        }
+    }
     // Automatic notifications: a row that would wait to send must still be ahead of now and before the
     // exam ends (the server checks the same); a switched-off row can always be saved.
     const autoProblems = autoNotificationProblems(newExam.autoNotifications || [], {
@@ -1362,6 +1383,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         certificateEnabled: exam.certificateEnabled ?? false,
         feedbackEnabled: exam.feedbackEnabled ?? true,
         endAtExamClose: exam.endAtExamClose ?? false,
+        lateEntryEnabled: exam.lateEntryEnabled ?? false,
+        lateEntryMinutes: clampLateEntryMinutes(exam.lateEntryMinutes),
         reconnectLimit: exam.reconnectLimit ?? 0,
         passPercent: exam.passPercent ?? 60,
         proctoringConfig: {
@@ -2636,6 +2659,71 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                       }}
                     />
                  </div>
+              </div>
+
+              <div>
+                <label className="block text-sm font-medium text-slate-700 mb-2">Late Entry</label>
+                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
+                  <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
+                      <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.lateEntryEnabled ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
+                        <input
+                          type="checkbox"
+                          className="sr-only"
+                          checked={newExam.lateEntryEnabled ?? false}
+                          onChange={e => setNewExam({
+                            ...newExam,
+                            lateEntryEnabled: e.target.checked,
+                            lateEntryMinutes: clampLateEntryMinutes(newExam.lateEntryMinutes),
+                          })}
+                        />
+                        <div className={`absolute top-1 left-1 bg-white w-3 h-3 rounded-full transition-transform ${newExam.lateEntryEnabled ? 'translate-x-4' : 'translate-x-0'}`}></div>
+                      </div>
+                      <span>Allow late entry only within a grace period</span>
+                  </label>
+                  {newExam.lateEntryEnabled && (() => {
+                    const tz = resolveExamTimezone(newExam.timezone);
+                    const minutes = Number(newExam.lateEntryMinutes);
+                    const validMinutes = Number.isInteger(minutes) && minutes >= LATE_ENTRY_MIN_MINUTES && minutes <= LATE_ENTRY_MAX_MINUTES;
+                    const start = Number(newExam.startTime);
+                    const cutoff = validMinutes && Number.isFinite(start) ? start + minutes * 60000 : NaN;
+                    const end = Number(newExam.endTime);
+                    return (
+                      <>
+                        <div className="flex items-center gap-2">
+                          <label htmlFor="late-entry-minutes" className="text-xs text-slate-600">Candidates can start up to</label>
+                          <input
+                            id="late-entry-minutes"
+                            type="number"
+                            min={LATE_ENTRY_MIN_MINUTES}
+                            max={LATE_ENTRY_MAX_MINUTES}
+                            step="1"
+                            className="w-20 px-2 py-1 border rounded-lg outline-none text-sm bg-white"
+                            value={newExam.lateEntryMinutes ?? LATE_ENTRY_DEFAULT_MINUTES}
+                            onChange={e => setNewExam({...newExam, lateEntryMinutes: Number(e.target.value)})}
+                          />
+                          <span className="text-xs text-slate-600">minutes after the start time</span>
+                        </div>
+                        {Number.isFinite(cutoff) ? (
+                          <p className="text-xs font-medium text-slate-700">
+                            Entry closes at {formatDateTimeInZone(cutoff, tz)} ({timezoneName(tz)}).
+                          </p>
+                        ) : (
+                          <p className="text-xs font-medium text-rose-600">
+                            Enter a whole number of minutes between {LATE_ENTRY_MIN_MINUTES} and {LATE_ENTRY_MAX_MINUTES}.
+                          </p>
+                        )}
+                        {Number.isFinite(cutoff) && Number.isFinite(end) && cutoff >= end && (
+                          <p className="text-[10px] text-amber-700 leading-tight">
+                            The grace period reaches past the end time ({formatTimeInZone(end, tz)}), so it has no effect: entry already closes at the end time.
+                          </p>
+                        )}
+                      </>
+                    );
+                  })()}
+                  <p className="text-[10px] text-slate-500 leading-tight">
+                    Example: exam starts 10:00 with 10 minutes → candidates can start until 10:10. Late candidates who already started earlier are not affected.
+                  </p>
+                </div>
               </div>
 
               <div>
@@ -4626,6 +4714,20 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                       <ShieldOff size={12} aria-hidden="true" /> Unproctored
                     </span>
                   )}
+                  {exam.lateEntryEnabled && (() => {
+                    const lateMinutes = clampLateEntryMinutes(exam.lateEntryMinutes);
+                    const tz = resolveExamTimezone(exam.timezone);
+                    return (
+                      <span
+                        className="lsc-chip-warm"
+                        title={Number.isFinite(exam.startTime)
+                          ? `Candidates can start until ${formatScheduleShort(exam.startTime + lateMinutes * 60000, tz)}`
+                          : `Candidates can start up to ${lateMinutes} minutes after the start time`}
+                      >
+                        <Clock size={12} aria-hidden="true" /> Late entry: {lateMinutes} min
+                      </span>
+                    );
+                  })()}
                 </div>
                 <button
                   onClick={e => {

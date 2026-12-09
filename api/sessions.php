@@ -242,10 +242,37 @@ function session_answers_closed(PDO $pdo, int $sessionId): bool {
 }
 
 /**
+ * SQL condition selecting the violation rows that count toward a violation limit. The exam page
+ * records every detector hit as evidence, but tags the follow-up hits of one continuing incident,
+ * device problems (camera unplugged, screen sharing stopped), brief / unconfirmed readings and
+ * review-only AI findings with metadata.countsTowardLimit = false — those must never add up to a
+ * termination. Rows without the flag (recorded before it existed) keep counting as they always did.
+ */
+function violation_counted_condition(PDO $pdo): string {
+    static $cond = null;
+    if ($cond === null) {
+        $cond = db_column_exists($pdo, 'violation_logs', 'metadata_json')
+            ? "(metadata_json IS NULL OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(metadata_json, '$.countsTowardLimit')), 'true') <> 'false')"
+            : '1=1';
+    }
+    return $cond;
+}
+
+/**
+ * The limit actually enforced for a configured limit: the candidate always gets at least one warning
+ * before an automatic termination, so a limit of 1 ends the attempt on the 2nd counted incident.
+ * Mirrors effectiveLimit() in ExamTake.tsx. 0 = no limit.
+ */
+function violation_effective_limit(int $limit): int {
+    return $limit > 0 ? max(2, $limit) : 0;
+}
+
+/**
  * The violation category whose recorded count has reached the exam's limit, or null. Mirrors
- * ExamTake.tsx (violationCategoriesByType + categoryLimits): the page ends the attempt itself at the
+ * ExamTake.tsx (violationCategoriesByType + effectiveLimit): the page ends the attempt itself at the
  * limit, so this only catches a page that was stopped from doing so. Retried uploads of the same
- * violation are counted once (same type + timestamp). Exams without auto-terminate, or unproctored,
+ * violation are counted once (same type + timestamp), and only rows that count toward a limit are
+ * considered (see violation_counted_condition). Exams without auto-terminate, or unproctored,
  * never breach.
  */
 function session_violation_limit_breach(PDO $pdo, string $examId, int $sessionId): ?string {
@@ -275,7 +302,8 @@ function session_violation_limit_breach(PDO $pdo, string $examId, int $sessionId
     ];
     $counts = [];
     try {
-        $stmt = $pdo->prepare('SELECT type, COUNT(DISTINCT occurred_at) AS n FROM violation_logs WHERE session_id = ? GROUP BY type');
+        $stmt = $pdo->prepare('SELECT type, COUNT(DISTINCT occurred_at) AS n FROM violation_logs WHERE session_id = ? AND '
+            . violation_counted_condition($pdo) . ' GROUP BY type');
         $stmt->execute([$sessionId]);
         foreach ($stmt->fetchAll() as $r) {
             $category = $categoryOf[(string)$r['type']] ?? null;
@@ -288,6 +316,7 @@ function session_violation_limit_breach(PDO $pdo, string $examId, int $sessionId
         return null;
     }
     foreach ($limits as $category => $limit) {
+        $limit = violation_effective_limit($limit);
         if ($limit > 0 && ($counts[$category] ?? 0) >= $limit) {
             return $category;
         }
@@ -295,10 +324,14 @@ function session_violation_limit_breach(PDO $pdo, string $examId, int $sessionId
     return null;
 }
 
-/** Violation counts by type already recorded for an attempt (restored on reconnect). */
+/**
+ * Counted incidents by type already recorded for an attempt (restored into the page's limit counters
+ * on reconnect). Review-only rows are left out so a reload can't turn evidence into strikes.
+ */
 function session_violation_counts(PDO $pdo, int $sessionId): array {
     try {
-        $stmt = $pdo->prepare('SELECT type, COUNT(*) AS n FROM violation_logs WHERE session_id = ? GROUP BY type');
+        $stmt = $pdo->prepare('SELECT type, COUNT(DISTINCT occurred_at) AS n FROM violation_logs WHERE session_id = ? AND '
+            . violation_counted_condition($pdo) . ' GROUP BY type');
         $stmt->execute([$sessionId]);
         $out = [];
         foreach ($stmt->fetchAll() as $r) {
@@ -943,6 +976,31 @@ if ($method === 'POST') {
             while ($log->nextRowset()) {}
             $log->closeCursor();
             json_response(['error' => $windowError[0], 'message' => $windowError[1]], 403);
+        }
+
+        // Late entry window (exams.late_entry_enabled, off by default): a FIRST entry after
+        // start_time + late_entry_minutes is refused. Server clock only, no slack — the admin chose
+        // the grace period. A reconnect into a live attempt already returned above, so a candidate
+        // who started in time is never affected; an admin-approved re-entry (earlier attempt, Renew
+        // or granted request since the exam started) is let through — see late_entry_override().
+        $lateEntry = exam_late_entry_state($pdo, (string)$examId, (int)$companyId);
+        if ($lateEntry !== null && $lateEntry['closed']) {
+            $override = late_entry_override($pdo, (int)$companyId, (string)$examId, (string)$studentId, $lateEntry['startTime']);
+            if (!$override['waived']) {
+                $clock = exam_late_entry_clock($lateEntry['cutoff'], $lateEntry['timezone']);
+                $message = "Entry closed at {$clock}. Contact your exam coordinator.";
+                $log = $pdo->prepare('CALL sp_log_access(?, ?, ?, ?, ?, ?)');
+                $log->execute([$companyId, $examId, $studentId, 'START', 'DENY', "Late entry refused: {$message}"]);
+                while ($log->nextRowset()) {}
+                $log->closeCursor();
+                json_response([
+                    'error' => 'LATE_ENTRY_CLOSED',
+                    'message' => $message,
+                    'entryClosedAt' => datetime_to_ms($lateEntry['cutoff']),
+                    'lateEntryMinutes' => $lateEntry['minutes'],
+                    'requestStatus' => $override['requestStatus'],
+                ], 403);
+            }
         }
 
         $userAgent = $_SERVER['HTTP_USER_AGENT'] ?? '';

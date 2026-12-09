@@ -43,15 +43,40 @@ export interface ViolationEpisode<T extends EpisodeSource = EpisodeSource> {
   first: T;
   /** The most recent raw event. Its wording carries the elapsed time for sustained incidents. */
   last: T;
+  /**
+   * Whether this incident counted toward the exam's violation limit. `null` for events recorded
+   * before the exam page tagged incidents (they always counted back then).
+   */
+  counted: boolean | null;
+  /** "Warning N of M" the candidate was shown for this incident, when it counted toward a limit. */
+  warning: { count: number; limit: number } | null;
+  /** Why an incident was recorded for review only (device problem, ambiguous AI reading, brief). */
+  reviewReason: string | null;
 }
+
+const incidentFlags = (v: EpisodeSource) => {
+  const m = v.metadata || null;
+  const counted = m && typeof m.countsTowardLimit === 'boolean' ? (m.countsTowardLimit as boolean) : null;
+  const w = m?.warning;
+  const warning = w && Number.isFinite(Number(w.count)) && Number.isFinite(Number(w.limit)) && Number(w.limit) > 0
+    ? { count: Number(w.count), limit: Number(w.limit) }
+    : null;
+  const reviewReason = m && typeof m.reviewReason === 'string' && m.reviewReason ? (m.reviewReason as string) : null;
+  return { counted, warning, reviewReason };
+};
 
 /**
  * Group raw violation events into episodes.
  *
- * Events are merged when they share a scope (one exam attempt), a type, AND a behavioural pattern,
- * and land within `gapMs` of the running episode. Grouping is keyed per behaviour rather than by
- * simple adjacency because while a camera is blind, NO_FACE and the absence pattern interleave —
- * each would otherwise keep chopping the other's run into fragments.
+ * Events the exam page tagged with `metadata.incidentId` are grouped by that id: the page already
+ * knows which detector hits belong to one continuous incident (it is also what it counted toward
+ * the violation limit), so the admin screens show exactly the incidents the candidate was warned
+ * about. Untagged (older) events fall back to the heuristic below.
+ *
+ * Heuristic: events are merged when they share a scope (one exam attempt), a type, AND a behavioural
+ * pattern, and land within `gapMs` of the running episode. Grouping is keyed per behaviour rather
+ * than by simple adjacency because while a camera is blind, NO_FACE and the absence pattern
+ * interleave — each would otherwise keep chopping the other's run into fragments.
  *
  * `input` need not be sorted. The result is ordered oldest-first.
  */
@@ -69,10 +94,12 @@ export function groupViolationEpisodes<T extends EpisodeSource>(
     const pattern = (v.metadata?.pattern as string | undefined) ?? '';
     // Never merge across candidates or attempts, even when the feed is global.
     const scope = v.sessionId != null ? `s${v.sessionId}` : `${v.examId ?? ''}|${v.studentId ?? ''}`;
-    const key = `${scope}::${v.type}::${pattern}`;
+    const incidentId = typeof v.metadata?.incidentId === 'string' ? (v.metadata.incidentId as string) : '';
+    const key = incidentId ? `${scope}::incident::${incidentId}` : `${scope}::${v.type}::${pattern}`;
+    const flags = incidentFlags(v);
 
     const cur = open.get(key);
-    if (cur && (v.timestamp - cur.endTs) <= gapMs) {
+    if (cur && (incidentId || (v.timestamp - cur.endTs) <= gapMs)) {
       cur.endTs = v.timestamp;
       cur.durationMs = cur.endTs - cur.startTs;
       cur.count += 1;
@@ -82,6 +109,10 @@ export function groupViolationEpisodes<T extends EpisodeSource>(
       if (v.description) cur.description = v.description;
       // Keep the FIRST snapshot: it shows what the camera looked like when the problem began.
       if (!cur.snapshot && v.snapshot) cur.snapshot = v.snapshot;
+      if (flags.counted === true) cur.counted = true;
+      else if (cur.counted === null && flags.counted === false) cur.counted = false;
+      if (!cur.warning && flags.warning) cur.warning = flags.warning;
+      if (!cur.reviewReason && flags.reviewReason) cur.reviewReason = flags.reviewReason;
       continue;
     }
 
@@ -96,6 +127,9 @@ export function groupViolationEpisodes<T extends EpisodeSource>(
       snapshot: v.snapshot ?? null,
       first: v,
       last: v,
+      counted: flags.counted,
+      warning: flags.warning,
+      reviewReason: flags.reviewReason,
     };
     open.set(key, episode);
     episodes.push(episode);

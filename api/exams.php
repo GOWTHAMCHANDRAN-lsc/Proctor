@@ -484,6 +484,9 @@ db_add_column_if_missing($pdo, 'exams', 'feedback_enabled', 'TINYINT(1) NOT NULL
 // closing at 12:00 gets one minute). Off = each attempt runs its full duration from its own start,
 // which is what every existing exam already does. Read by sessions.php and results.php.
 db_add_column_if_missing($pdo, 'exams', 'end_at_exam_close', 'TINYINT(1) NOT NULL DEFAULT 0');
+// Optional late-entry cut-off (start time + N minutes) for a candidate's first entry. Off by default,
+// so existing exams are unchanged. Enforced by sessions.php start.
+ensure_exam_late_entry_columns($pdo);
 // Optional cap on the length of a descriptive (TEXT) answer. NULL = no limit, which is what every
 // existing question keeps, so adding this changes nothing until an admin sets a value.
 db_add_column_if_missing($pdo, 'questions', 'word_limit', 'INT NULL AFTER marks');
@@ -574,6 +577,8 @@ function build_exam_response(array $row, PDO $pdo, int $companyId, bool $include
         'certificateEnabled' => (bool)($row['certificate_enabled'] ?? 0),
         'feedbackEnabled' => (bool)($row['feedback_enabled'] ?? 1),
         'endAtExamClose' => (bool)($row['end_at_exam_close'] ?? 0),
+        'lateEntryEnabled' => (bool)($row['late_entry_enabled'] ?? 0),
+        'lateEntryMinutes' => normalize_late_entry_minutes($row['late_entry_minutes'] ?? null),
         'attemptPolicy' => $row['attempt_policy'] ?? 'LAST',
         'passPercent' => isset($row['pass_percent']) ? (int)$row['pass_percent'] : 60,
         'reconnectLimit' => isset($row['reconnect_limit']) ? (int)$row['reconnect_limit'] : 0,
@@ -1452,6 +1457,25 @@ if ($method === 'POST') {
             $closeUpdate->closeCursor();
         }
 
+        // Late entry window: same rule — only the fields the payload carries are changed, so a save
+        // from an older client keeps the stored setting. Minutes are clamped to 1..240.
+        if (exam_late_entry_ready($pdo)
+            && (array_key_exists('lateEntryEnabled', $exam) || array_key_exists('lateEntryMinutes', $exam))) {
+            $lateSets = [];
+            $lateArgs = [];
+            if (array_key_exists('lateEntryEnabled', $exam)) {
+                $lateSets[] = 'late_entry_enabled = ?';
+                $lateArgs[] = exam_bool_flag($exam['lateEntryEnabled'] ?? null, false) ? 1 : 0;
+            }
+            if (array_key_exists('lateEntryMinutes', $exam)) {
+                $lateSets[] = 'late_entry_minutes = ?';
+                $lateArgs[] = normalize_late_entry_minutes($exam['lateEntryMinutes'] ?? null);
+            }
+            $lateUpdate = $pdo->prepare('UPDATE exams SET ' . implode(', ', $lateSets) . ' WHERE id = ? AND company_id = ?');
+            $lateUpdate->execute(array_merge($lateArgs, [$id, $companyId]));
+            $lateUpdate->closeCursor();
+        }
+
         if (exam_proctoring_mode_ready($pdo)) {
             $modeUpdate = $pdo->prepare('UPDATE exams SET proctoring_mode = ?, show_violation_alerts = ?, auto_terminate = ? WHERE id = ? AND company_id = ?');
             $modeUpdate->execute([$proctoringMode, $showAlerts ? 1 : 0, $autoTerminate ? 1 : 0, $id, $companyId]);
@@ -1639,6 +1663,15 @@ if ($method === 'POST') {
     $exam['assignedStudentIds'] = is_array($assignedIds) ? array_values(array_unique($assignedIds)) : [];
     $exam['assignedBatchIds'] = $assignedBatchIds;
     $exam['allowedDeviceTypes'] = $allowedDevices;
+    // Late entry window as stored (normalised minutes; unchanged when the payload left it out).
+    if (exam_late_entry_ready($pdo)) {
+        $lateStmt = $pdo->prepare('SELECT late_entry_enabled, late_entry_minutes FROM exams WHERE id = ? AND company_id = ? LIMIT 1');
+        $lateStmt->execute([$id, $companyId]);
+        $lateRow = $lateStmt->fetch() ?: [];
+        $lateStmt->closeCursor();
+        $exam['lateEntryEnabled'] = (bool)($lateRow['late_entry_enabled'] ?? 0);
+        $exam['lateEntryMinutes'] = normalize_late_entry_minutes($lateRow['late_entry_minutes'] ?? null);
+    }
     $exam['attemptPolicy'] = 'LAST';
     $exam['passPercent'] = $passPercent;
     $exam['proctoringConfig'] = array_merge([

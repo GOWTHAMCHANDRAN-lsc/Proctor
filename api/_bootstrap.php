@@ -1463,6 +1463,127 @@ function ensure_exam_proctoring_mode_columns(PDO $pdo): void {
 }
 
 /**
+ * Per-exam "late entry window" (Exam.lateEntryEnabled / lateEntryMinutes, set in the exam editor).
+ * On = a candidate may begin a NEW attempt only until start_time + late_entry_minutes; sessions.php
+ * start refuses later first entries with LATE_ENTRY_CLOSED. Off (the default, and what every existing
+ * exam keeps) = entry stays open until the exam's end time, as before. The minutes are kept while the
+ * switch is off so turning it back on restores the admin's last value.
+ */
+const LATE_ENTRY_DEFAULT_MINUTES = 10;
+const LATE_ENTRY_MIN_MINUTES = 1;
+const LATE_ENTRY_MAX_MINUTES = 240;
+
+function ensure_exam_late_entry_columns(PDO $pdo): void {
+    db_add_column_if_missing($pdo, 'exams', 'late_entry_enabled', 'TINYINT(1) NOT NULL DEFAULT 0');
+    db_add_column_if_missing($pdo, 'exams', 'late_entry_minutes', 'INT NULL');
+}
+
+function exam_late_entry_ready(PDO $pdo): bool {
+    return db_column_exists($pdo, 'exams', 'late_entry_enabled') && db_column_exists($pdo, 'exams', 'late_entry_minutes');
+}
+
+/** Clamp a grace period to 1..240 minutes; anything unreadable becomes the default (10). */
+function normalize_late_entry_minutes($raw): int {
+    if ($raw === null || $raw === '' || !is_numeric($raw)) {
+        return LATE_ENTRY_DEFAULT_MINUTES;
+    }
+    return max(LATE_ENTRY_MIN_MINUTES, min(LATE_ENTRY_MAX_MINUTES, (int)$raw));
+}
+
+/**
+ * The exam's late-entry cut-off, or null when the window is off (or the exam has no start time).
+ * Computed entirely in MySQL against NOW(3) — the same clock and the same UTC start_time the
+ * existing entry window in sessions.php start uses (the connection is pinned to +00:00 above, and
+ * PHP writes exams.start_time in UTC), so the cut-off can't drift by the server's timezone offset.
+ *
+ * @return array{closed: bool, cutoff: string, startTime: string, minutes: int, timezone: ?string}|null
+ */
+function exam_late_entry_state(PDO $pdo, string $examId, int $companyId): ?array {
+    if (!exam_late_entry_ready($pdo)) {
+        return null;
+    }
+    $minutesSql = 'GREATEST(' . LATE_ENTRY_MIN_MINUTES . ', LEAST(' . LATE_ENTRY_MAX_MINUTES
+        . ', COALESCE(late_entry_minutes, ' . LATE_ENTRY_DEFAULT_MINUTES . ')))';
+    $tzSql = db_column_exists($pdo, 'exams', 'timezone') ? 'timezone' : 'NULL AS timezone';
+    $stmt = $pdo->prepare("SELECT start_time, {$minutesSql} AS minutes, {$tzSql},
+                                  DATE_ADD(start_time, INTERVAL {$minutesSql} MINUTE) AS cutoff,
+                                  (NOW(3) > DATE_ADD(start_time, INTERVAL {$minutesSql} MINUTE)) AS closed
+                             FROM exams
+                            WHERE id = ? AND company_id = ? AND late_entry_enabled = 1 AND start_time IS NOT NULL
+                            LIMIT 1");
+    $stmt->execute([$examId, $companyId]);
+    $row = $stmt->fetch();
+    $stmt->closeCursor();
+    if (!$row) {
+        return null;
+    }
+    return [
+        'closed' => (int)$row['closed'] === 1,
+        'cutoff' => (string)$row['cutoff'],
+        'startTime' => (string)$row['start_time'],
+        'minutes' => (int)$row['minutes'],
+        'timezone' => isset($row['timezone']) && $row['timezone'] !== '' ? (string)$row['timezone'] : null,
+    ];
+}
+
+/**
+ * "HH:MM" of a UTC DATETIME in the exam's timezone. Exams with no stored zone use Asia/Kolkata — the
+ * same default the editor and candidate page use (services/timezone.ts DEFAULT_EXAM_TIMEZONE).
+ */
+function exam_late_entry_clock(string $utcDatetime, ?string $timezone): string {
+    try {
+        $zone = new DateTimeZone($timezone !== null && $timezone !== '' ? $timezone : 'Asia/Kolkata');
+    } catch (Throwable $e) {
+        $zone = new DateTimeZone('Asia/Kolkata');
+    }
+    try {
+        return (new DateTimeImmutable($utcDatetime, new DateTimeZone('UTC')))->setTimezone($zone)->format('H:i');
+    } catch (Throwable $e) {
+        return substr($utcDatetime, 11, 5);
+    }
+}
+
+/**
+ * Whether an admin has let this candidate in past the late-entry cut-off. Any one of:
+ *  - an earlier attempt exists: they entered on time, and a NEW attempt only gets this far after the
+ *    earlier gates in sessions.php start (COMPLETED blocks; TERMINATED / violation-blocked need an
+ *    admin Renew or a granted reattempt request), so it is an admin-approved reattempt;
+ *  - an admin Renew (action=reset, logged RESET/OK) made at or after the exam's start time;
+ *  - a GRANTED REATTEMPT access request filed at or after the exam's start time (the late candidate's
+ *    own "Request access", reviewed in Security Feed).
+ * Renews and requests from before the exam started (an earlier schedule) do not count.
+ *
+ * @return array{waived: bool, requestStatus: ?string}
+ */
+function late_entry_override(PDO $pdo, int $companyId, string $examId, string $studentId, string $examStartTime): array {
+    $prior = db_scalar_int($pdo, 'SELECT COUNT(*) FROM exam_sessions WHERE company_id = ? AND exam_id = ? AND student_id = ?',
+        [$companyId, $examId, $studentId]);
+    if ($prior > 0) {
+        return ['waived' => true, 'requestStatus' => null];
+    }
+    $renewed = db_scalar_int($pdo, "SELECT COUNT(*) FROM exam_access_logs
+                                     WHERE company_id = ? AND exam_id = ? AND student_id = ?
+                                       AND action = 'RESET' AND status = 'OK' AND created_at >= ?",
+        [$companyId, $examId, $studentId, $examStartTime]) > 0;
+    if ($renewed) {
+        return ['waived' => true, 'requestStatus' => null];
+    }
+    $requestStatus = null;
+    try {
+        $reqStmt = $pdo->prepare("SELECT status FROM exam_access_requests
+                                  WHERE company_id = ? AND exam_id = ? AND student_id = ?
+                                    AND request_type = 'REATTEMPT' AND requested_at >= ?
+                                  ORDER BY requested_at DESC, id DESC LIMIT 1");
+        $reqStmt->execute([$companyId, $examId, $studentId, $examStartTime]);
+        $requestStatus = $reqStmt->fetchColumn() ?: null;
+        $reqStmt->closeCursor();
+    } catch (Throwable $e) {
+        $requestStatus = null; // request table missing on an old database
+    }
+    return ['waived' => $requestStatus === 'GRANTED', 'requestStatus' => $requestStatus];
+}
+
+/**
  * Email-driven exam requests. An authorised employee (exam_requesters: one per email address, each
  * with its own security code, stored only as a password_hash) emails a filled-in template to the
  * platform mailbox; scripts/mail_intake.py hands each message to scripts/exam_request_intake.php,

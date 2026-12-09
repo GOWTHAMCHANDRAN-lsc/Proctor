@@ -1,13 +1,14 @@
 import React from 'react';
 import { AlertCircle, Bell, CheckCircle, Clock, Info, Mail, MessageCircle, Plus, Trash2 } from 'lucide-react';
-import type { AutoNotification, AutoNotificationKind, Exam, ExamMailKind } from '../../types';
+import type { AutoNotification, AutoNotificationKind, Exam, ExamMailAttachment, ExamMailKind } from '../../types';
 import { epochToZonedInput, formatDateTimeInZone, resolveExamTimezone, zonedInputToEpoch } from '../../services/timezone';
+import { AttachFileOption } from './ExamEmailsEditor';
 
 // "Automatic notifications" section of the exam editor, plus the helpers the editor, the exam cards
 // and the save path share. Rows are stored by api/notify_schedules.php and fired every minute by
 // scripts/notify_worker.php, which creates an ordinary background send (the same email / WhatsApp
-// message, link and attachment as the Notify / Reminder buttons), for the assigned students who have
-// not started the exam. Keep the rules here in step with notify_schedules_prepare() and
+// message and link as the Notify / Reminder buttons; the exam's uploaded file only when the row's
+// "Attach" is ticked, off by default), for the assigned students who have not started the exam. Keep the rules here in step with notify_schedules_prepare() and
 // notify_schedule_run() on the server.
 
 /** A row first looked at more than this long after its time is skipped once the exam has started. */
@@ -213,14 +214,19 @@ export const copyAutoNotifications = (rows: AutoNotification[] | undefined, star
       };
     });
 
-/** What the save sends: the settings and ids only (status / editor fields are not stored from the client). */
-export const autoNotificationsPayload = (rows: AutoNotification[]): AutoNotification[] =>
+/**
+ * What the save sends: the settings and ids only (status / editor fields are not stored from the client).
+ * `hasAttachment` = the exam will have an uploaded file after this save; without one "Attach" is saved
+ * off, so a file uploaded later is never sent by a row ticked for an earlier, removed file.
+ */
+export const autoNotificationsPayload = (rows: AutoNotification[], hasAttachment = true): AutoNotification[] =>
   rows.map(r => ({
     ...(r.id ? { id: r.id } : {}),
     kind: r.kind, timing: r.timing,
     offsetMinutes: r.timing === 'RELATIVE' ? r.offsetMinutes : null,
     sendAt: r.timing === 'ABSOLUTE' ? r.sendAt : null,
     useEmail: r.useEmail, useWhatsApp: r.useWhatsApp, enabled: r.enabled,
+    attachFile: hasAttachment && r.useEmail && !!r.attachFile,
   }));
 
 /** The exam card's chip: the next automatic send, or that the exam must be published. null = nothing to show. */
@@ -263,11 +269,13 @@ interface AutoNotificationsEditorProps {
   startChanged: boolean;
   /** The old 24h / 1h switches were converted into the rows marked `legacy`. */
   convertedLegacy: boolean;
+  /** The exam's uploaded email file (including an unsaved change); each row can tick "Attach" for it. */
+  attachment?: ExamMailAttachment | null;
   /** Extra content at the bottom (the legacy invitation wording sub-section). */
   children?: React.ReactNode;
 }
 
-export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = ({ rows, onChange, exam, waReadyFor, loaded, startChanged, convertedLegacy, children }) => {
+export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = ({ rows, onChange, exam, waReadyFor, loaded, startChanged, convertedLegacy, attachment, children }) => {
   const tz = resolveExamTimezone(exam.timezone);
   const now = Date.now();
   const ctx: AutoContext = { startTime: exam.startTime, endTime: exam.endTime, status: exam.status, waReadyFor, loaded, startChanged, now };
@@ -428,6 +436,14 @@ export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = (
                   <span className="text-xs text-slate-500">WhatsApp only for the {waReadyFor('INVITE') ? 'invitations' : 'reminders'}.</span>
                 )}
               </div>
+              {/* Only when the exam has an uploaded file; off unless ticked for this row. */}
+              <AttachFileOption
+                attachment={attachment}
+                checked={!!row.attachFile}
+                disabled={!row.useEmail}
+                withLink={row.kind !== 'REMINDER'}
+                onChange={checked => update(row.key, { attachFile: checked })}
+              />
 
               <div className="text-xs border-t border-slate-100 pt-2 space-y-0.5">
                 <p className="text-slate-600">

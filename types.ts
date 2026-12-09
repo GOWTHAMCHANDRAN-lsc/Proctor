@@ -159,6 +159,8 @@ export interface AutoNotification {
   sendAt: number | null;
   useEmail: boolean;
   useWhatsApp: boolean;
+  /** The emails carry the exam's uploaded file. Off unless ticked (absent = off). */
+  attachFile?: boolean;
   enabled: boolean;
   /** Server-computed: SCHEDULED (waiting) · FIRING (being started) · SENT · SKIPPED (why in lastError). */
   status?: 'SCHEDULED' | 'FIRING' | 'SENT' | 'SKIPPED';
@@ -819,6 +821,8 @@ export interface NotifyJob {
   total: number;
   useEmail: boolean;
   useWhatsApp: boolean;
+  /** The emails of this send carry the exam's uploaded file (ticked when it was started). */
+  attachFile?: boolean;
   /** noEmail = students with no email address on file (not part of the email total). */
   email: { sent: number; failed: number; pending: number; noEmail: number };
   whatsapp: { sent: number; failed: number; pending: number; noMobile: number };

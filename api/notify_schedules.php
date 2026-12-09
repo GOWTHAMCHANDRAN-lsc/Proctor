@@ -9,7 +9,8 @@ declare(strict_types=1);
  * API shape. Firing a row lives in api/notify_jobs.php (notify_schedule_run(), called by
  * scripts/notify_worker.php every minute): it creates ordinary notification jobs with
  * notify_job_create(), so an automatic send is exactly a manual send (same email / WhatsApp
- * templates, links, attachment and per-exam saved wording), only started by the clock.
+ * templates, links and per-exam saved wording), only started by the clock. The exam's uploaded file
+ * goes with the emails only when the row's attach_file is on (off by default).
  *
  * Each row:
  *   kind     NOTIFY (invitation with the student's link) | REMINDER (no link, the existing Reminder) |
@@ -17,6 +18,7 @@ declare(strict_types=1);
  *   timing   offset_minutes = N minutes before the exam's start (relative: moves with the start time,
  *            the due time is computed when the worker looks), or send_at = an exact UTC instant.
  *   channels use_email / use_whatsapp (at least one).
+ *   attach   attach_file = the emails carry the exam's uploaded file (default 0 = no attachment).
  *   status   SCHEDULED → FIRING (claimed by one worker) → SENT (jobs created) | SKIPPED (why in
  *            last_error). A changed row (time, type or channels) goes back to SCHEDULED on save.
  *
@@ -55,6 +57,7 @@ function ensure_exam_notification_schedule_schema(PDO $pdo): void {
       send_at        DATETIME NULL,
       use_email      TINYINT(1) NOT NULL DEFAULT 1,
       use_whatsapp   TINYINT(1) NOT NULL DEFAULT 0,
+      attach_file    TINYINT(1) NOT NULL DEFAULT 0,
       enabled        TINYINT(1) NOT NULL DEFAULT 1,
       status         VARCHAR(16) NOT NULL DEFAULT 'SCHEDULED',
       fired_at       DATETIME NULL,
@@ -67,6 +70,8 @@ function ensure_exam_notification_schedule_schema(PDO $pdo): void {
       INDEX idx_exam_notification_schedules_due (status, enabled),
       INDEX idx_exam_notification_schedules_exam (company_id, exam_id)
     ) ENGINE=InnoDB");
+    // Tables created before the attachment became opt-in: existing rows read as 0 (no attachment).
+    db_add_column_if_missing($pdo, 'exam_notification_schedules', 'attach_file', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER use_whatsapp');
 }
 
 /** A UTC DATETIME column value → epoch ms (null when empty/unreadable). */
@@ -94,6 +99,7 @@ function notify_schedule_public(array $row): array {
         'sendAt' => $relative ? null : notify_schedule_ms($row['send_at'] ?? null),
         'useEmail' => (bool)$row['use_email'],
         'useWhatsApp' => (bool)$row['use_whatsapp'],
+        'attachFile' => (bool)($row['attach_file'] ?? false),
         'enabled' => (bool)$row['enabled'],
         'status' => (string)$row['status'],
         'firedAt' => notify_schedule_ms($row['fired_at'] ?? null),
@@ -136,7 +142,7 @@ function notify_schedule_bool($raw, bool $fallback): bool {
 /**
  * Validate one posted row into what gets stored. Returns null and sets $error when invalid.
  * Shape: {id?, kind, timing?: RELATIVE|ABSOLUTE, offsetMinutes?, sendAt? (epoch ms), useEmail,
- * useWhatsApp, enabled}. Status / result fields the client echoes back are ignored.
+ * useWhatsApp, attachFile? (default false), enabled}. Status / result fields the client echoes back are ignored.
  */
 function notify_schedule_normalize_row($raw, ?string &$error = null): ?array {
     $error = null;
@@ -195,6 +201,7 @@ function notify_schedule_normalize_row($raw, ?string &$error = null): ?array {
         'send_at_ms' => $sendAtMs,
         'use_email' => $useEmail ? 1 : 0,
         'use_whatsapp' => $useWhatsApp ? 1 : 0,
+        'attach_file' => notify_schedule_bool($raw['attachFile'] ?? null, false) ? 1 : 0,
         'enabled' => notify_schedule_bool($raw['enabled'] ?? null, true) ? 1 : 0,
     ];
 }
@@ -218,7 +225,8 @@ function notify_schedule_describe(array $row): string {
  * A row keeps its id only when that id is already one of THIS exam's rows (company-scoped); any other
  * id (a duplicated or imported exam carries its source's ids) is treated as a new row. A stored row
  * that already fired (SENT / SKIPPED) goes back to SCHEDULED only if its time, type or channels
- * changed; switching it off and on again alone does not resend it.
+ * changed; switching it off and on again alone does not resend it, and neither does ticking or
+ * unticking "Attach file" (it only affects sends still to come).
  *
  * Time checks apply only to rows that will be waiting to send after this save (new, changed, or a
  * scheduled row switched back on): the time must not have passed and must be before the exam ends.
@@ -296,7 +304,7 @@ function notify_schedules_apply(PDO $pdo, array $plan, ?string $actor): void {
         $del->execute(array_merge([$companyId, $examId], $plan['deletes']));
         $del->closeCursor();
     }
-    $fields = 'kind = ?, offset_minutes = ?, send_at = ?, use_email = ?, use_whatsapp = ?, enabled = ?';
+    $fields = 'kind = ?, offset_minutes = ?, send_at = ?, use_email = ?, use_whatsapp = ?, attach_file = ?, enabled = ?';
     // A row being fired right now (FIRING) keeps its status: the worker marks it when it is done.
     $resetStmt = $pdo->prepare("UPDATE exam_notification_schedules SET {$fields}, status = 'SCHEDULED', fired_at = NULL, due_at_fired = NULL, result_json = NULL, last_error = NULL
                                  WHERE id = ? AND company_id = ? AND exam_id = ? AND status <> 'FIRING'");
@@ -305,15 +313,15 @@ function notify_schedules_apply(PDO $pdo, array $plan, ?string $actor): void {
     $plainStmt = $pdo->prepare("UPDATE exam_notification_schedules SET {$fields} WHERE id = ? AND company_id = ? AND exam_id = ?");
     foreach ($plan['updates'] as $row) {
         $stmt = $row['reset'] ? $resetStmt : ($row['changed'] ? $changeStmt : $plainStmt);
-        $stmt->execute([$row['kind'], $row['offset_minutes'], $row['send_at'], $row['use_email'], $row['use_whatsapp'], $row['enabled'], $row['id'], $companyId, $examId]);
+        $stmt->execute([$row['kind'], $row['offset_minutes'], $row['send_at'], $row['use_email'], $row['use_whatsapp'], $row['attach_file'], $row['enabled'], $row['id'], $companyId, $examId]);
         $stmt->closeCursor();
     }
     if (count($plan['inserts']) > 0) {
-        $ins = $pdo->prepare("INSERT INTO exam_notification_schedules (company_id, exam_id, kind, offset_minutes, send_at, use_email, use_whatsapp, enabled, status, created_by)
-                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED', ?)");
+        $ins = $pdo->prepare("INSERT INTO exam_notification_schedules (company_id, exam_id, kind, offset_minutes, send_at, use_email, use_whatsapp, attach_file, enabled, status, created_by)
+                              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'SCHEDULED', ?)");
         $by = $actor !== null ? mb_substr($actor, 0, 255, 'UTF-8') : null;
         foreach ($plan['inserts'] as $row) {
-            $ins->execute([$companyId, $examId, $row['kind'], $row['offset_minutes'], $row['send_at'], $row['use_email'], $row['use_whatsapp'], $row['enabled'], $by]);
+            $ins->execute([$companyId, $examId, $row['kind'], $row['offset_minutes'], $row['send_at'], $row['use_email'], $row['use_whatsapp'], $row['attach_file'], $row['enabled'], $by]);
         }
         $ins->closeCursor();
     }

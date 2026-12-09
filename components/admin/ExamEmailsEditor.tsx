@@ -124,22 +124,67 @@ type BlockKey = 'showSchedule' | 'showDuration' | 'showQuestions' | 'showCandida
 
 const SAMPLE_CANDIDATE = 'Alex Morgan';
 
-/** The attachment line shown with an email preview (the file itself is not part of the HTML). */
+/**
+ * The attachment line shown with an email preview (the file itself is not part of the HTML). The
+ * uploaded file is only sent when "Attach" is ticked for a send, so the line says so.
+ */
 export const AttachmentNote: React.FC<{ attachment: ExamMailAttachment | null | undefined; className?: string }> = ({ attachment, className = '' }) => {
   if (!attachment) return null;
   return (
     <p className={`text-xs text-slate-500 break-words flex items-start gap-1.5 ${className}`}>
       <Paperclip size={12} className="shrink-0 mt-0.5" aria-hidden="true" />
       <span>
-        Attachment: <span className="font-medium text-slate-800">{attachment.name}</span> ({formatFileSize(attachment.size)})
+        Kept ready: <span className="font-medium text-slate-800">{attachment.name}</span> ({formatFileSize(attachment.size)}) —
+        not part of this email unless “Attach” is ticked when sending.
       </span>
     </p>
   );
 };
 
+export const ATTACH_SPAM_HINT = 'Attachments make emails larger and more likely to be filtered as spam';
+
+/**
+ * "Attach <file> (<size>)" for a send (Notify, Mail Composer, automatic notification). The exam's
+ * uploaded file goes with the emails only when this is ticked; the caller keeps it unticked by
+ * default. Renders nothing when the exam has no file. `withLink` = the email carries the exam link
+ * (invitations), which the hint then points out.
+ */
+export const AttachFileOption: React.FC<{
+  attachment: ExamMailAttachment | null | undefined;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+  /** e.g. Email is not ticked: only an email can carry the file. */
+  disabled?: boolean;
+  withLink?: boolean;
+  className?: string;
+}> = ({ attachment, checked, onChange, disabled = false, withLink = true, className = '' }) => {
+  if (!attachment) return null;
+  return (
+    <div className={className}>
+      <label className={`flex items-start gap-2 text-sm text-slate-700 select-none ${disabled ? 'opacity-60' : 'cursor-pointer'}`}>
+        <input
+          type="checkbox"
+          className="mt-0.5"
+          checked={checked && !disabled}
+          disabled={disabled}
+          onChange={e => onChange(e.target.checked)}
+        />
+        <Paperclip size={14} className="shrink-0 mt-0.5 text-slate-500" aria-hidden="true" />
+        <span className="min-w-0">
+          Attach <span className="font-medium text-slate-900 break-all">{attachment.name}</span> ({formatFileSize(attachment.size)})
+          {disabled && <span className="text-slate-500"> (email only)</span>}
+        </span>
+      </label>
+      <p className="text-xs text-slate-500 mt-0.5 pl-6">
+        {ATTACH_SPAM_HINT}{withLink ? '; the exam link is already in the email.' : '.'}
+      </p>
+    </div>
+  );
+};
+
 /** The exam's email attachment as the editor shows it, including a change not saved yet. */
 export interface ExamAttachmentField {
-  /** The file the emails will carry once the exam is saved (the stored one, or the one just chosen). */
+  /** The exam's file once the exam is saved (the stored one, or the one just chosen). Sent only when ticked for a send. */
   current: ExamMailAttachment | null;
   /** 'upload' = a new file was chosen, 'remove' = the stored file will be removed; null = unchanged. */
   pending: 'upload' | 'remove' | null;
@@ -152,7 +197,8 @@ export interface ExamAttachmentField {
 /**
  * The exam editor's "Emails" section: per-exam invitation and reminder content and design, with a
  * live preview rendered by the same builder that sends. Edits go straight into the draft exam's
- * `mailTemplates` and are saved with the exam; so is the optional attachment.
+ * `mailTemplates` and are saved with the exam; so is the optional attachment (kept ready, sent only
+ * when "Attach" is ticked for a send).
  */
 export const ExamEmailsEditor: React.FC<{
   /** The draft exam (with its effective proctoring config) — schedule, mode and devices drive the preview. */
@@ -160,7 +206,7 @@ export const ExamEmailsEditor: React.FC<{
   /** Link shown in the invitation preview (a sample, never a real token). */
   sampleLink: string;
   onChange: (templates: MailTemplates) => void;
-  /** The optional document both emails carry. Omit to hide the attachment field. */
+  /** The optional document the emails can carry when "Attach" is ticked for a send. Omit to hide the attachment field. */
   attachment?: ExamAttachmentField;
 }> = ({ exam, sampleLink, onChange, attachment }) => {
   const [kind, setKind] = useState<ExamMailKind>('INVITE');
@@ -330,8 +376,12 @@ export const ExamEmailsEditor: React.FC<{
                 <Paperclip size={14} aria-hidden="true" /> Attachment <span className="font-normal text-slate-400">(optional)</span>
               </p>
               <p className="text-[11px] text-slate-500 mt-1">
-                One document sent with every invitation and reminder email of this exam. PDF, Word, Excel,
+                One document you can include with this exam's invitation and reminder emails. PDF, Word, Excel,
                 PowerPoint, text, CSV, PNG or JPG, up to 5 MB.
+              </p>
+              <p className="text-[11px] text-slate-600 mt-1">
+                <span className="font-semibold">It is not sent automatically.</span> This file is kept ready; tick
+                “Attach” when sending (Notify, Reminder / Mail Composer or an automatic notification) to include it.
               </p>
             </div>
             <input
@@ -339,7 +389,7 @@ export const ExamEmailsEditor: React.FC<{
               type="file"
               accept={EXAM_ATTACHMENT_ACCEPT}
               className="sr-only"
-              aria-label="Choose a file to attach to this exam's emails"
+              aria-label="Choose a file to keep ready for this exam's emails"
               tabIndex={-1}
               onChange={e => {
                 pickAttachment(e.target.files?.[0]);

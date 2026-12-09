@@ -4,9 +4,10 @@ declare(strict_types=1);
 /**
  * The optional document an exam's emails carry (exam editor → Emails → Attachment).
  *
- * One file per exam. It is attached to every invitation and reminder email of that exam, by every
- * sender: the background send jobs (notify_jobs.php), approved exam-request invitations
- * (exam_requests.php) and LMS invitations (integrations.php). The file lives outside the web root in
+ * One file per exam, kept ready. It is NOT attached automatically: only the background send jobs
+ * (notify_jobs.php) attach it, and only for a send whose attach_file is on (the admin ticked
+ * "Attach <file>" in the send dialog, or on an automatic notification). Approved exam-request
+ * invitations (exam_requests.php) and LMS invitations (integrations.php) never carry it. The file lives outside the web root in
  * storage/exam_attachments/ and is never served over HTTP; exam_mail_attachments holds its name,
  * type and size. Deleting the exam deletes the row (foreign key) and exams.php removes the file.
  *
@@ -20,7 +21,7 @@ declare(strict_types=1);
 
 require_once __DIR__ . '/_bootstrap.php';
 
-/** 5 MB: every recipient's email carries the file. Same limit as services/examAttachment.ts. */
+/** 5 MB: when a send attaches it, every recipient's email carries the file. Same limit as services/examAttachment.ts. */
 const EXAM_ATTACHMENT_MAX_BYTES = 5242880;
 const EXAM_ATTACHMENT_MAX_NAME_CHARS = 100;
 
@@ -226,7 +227,7 @@ function exam_attachment_store(PDO $pdo, string $examId, string $fileName, strin
         return ['ok' => false, 'error' => 'The file is empty.'];
     }
     if ($size > EXAM_ATTACHMENT_MAX_BYTES) {
-        return ['ok' => false, 'error' => 'The file is larger than 5 MB. Every email carries it, so please attach a smaller file.'];
+        return ['ok' => false, 'error' => 'The file is larger than 5 MB. When it is attached, every email carries it, so please choose a smaller file.'];
     }
     if (!exam_attachment_content_ok($ext, $data)) {
         return ['ok' => false, 'error' => 'This file is not a valid .' . $ext . ' file. Please check it opens on your computer and try again.'];
@@ -365,7 +366,7 @@ if ($action === 'UPLOAD') {
     }
     // Checked on the encoded length first, so an oversized upload is refused before it is decoded.
     if (strlen($encoded) > (int)ceil(EXAM_ATTACHMENT_MAX_BYTES / 3) * 4 + 4) {
-        json_response(['error' => 'The file is larger than 5 MB. Every email carries it, so please attach a smaller file.'], 400);
+        json_response(['error' => 'The file is larger than 5 MB. When it is attached, every email carries it, so please choose a smaller file.'], 400);
     }
     $data = base64_decode($encoded, true);
     if ($data === false) {

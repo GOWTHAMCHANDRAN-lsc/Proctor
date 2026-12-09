@@ -96,6 +96,20 @@ function encode_subject(string $subject): string {
 // invitations look like a dump of code in text-only / preview mail clients).
 function html_to_plain(string $html): string {
     $s = preg_replace('#<(head|style|script)\b[^>]*>.*?</\1>#is', '', $html) ?? $html;
+    // Keep link targets: "Open Exam Portal" alone is useless in a text-only client, and a plain part
+    // that hides URLs the HTML part contains is a mismatch some spam filters score. Tracking pixels
+    // and other images carry no text and are dropped by strip_tags below.
+    $s = preg_replace_callback('#<a\b[^>]*\bhref\s*=\s*(["\'])(.*?)\1[^>]*>(.*?)</a>#is', static function (array $m): string {
+        $href = trim(html_entity_decode($m[2], ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        $label = trim(html_entity_decode(strip_tags($m[3]), ENT_QUOTES | ENT_HTML5, 'UTF-8'));
+        if ($href === '' || stripos($href, 'mailto:') === 0 || $href[0] === '#') {
+            return $m[3];
+        }
+        if ($label === '' || $label === $href || rtrim($label, '/') === rtrim($href, '/')) {
+            return ' ' . $href . ' ';
+        }
+        return $m[3] . ' (' . $href . ')';
+    }, $s) ?? $s;
     $s = preg_replace('#<br\s*/?>#i', "\n", $s) ?? $s;
     $s = preg_replace('#</(p|div|tr|h[1-6]|table|li|td)>#i', "\n", $s) ?? $s;
     $text = html_entity_decode(strip_tags($s), ENT_QUOTES | ENT_HTML5, 'UTF-8');
@@ -151,13 +165,21 @@ function build_mime_data(string $from, string $to, string $subject, string $html
     $alt[] = '';
     $alt[] = "--{$altBoundary}--";
 
+    // Reply-To: a monitored address (MAIL_REPLY_TO), else the sender itself, so replies from
+    // students reach a real inbox. Auto-Submitted / X-Auto-Response-Suppress mark this as automated
+    // system mail (RFC 3834), which stops out-of-office loops and is what legitimate senders set.
+    $replyTo = function_exists('pg_env') ? trim((string)pg_env('MAIL_REPLY_TO', '')) : '';
+    $replyTo = sanitize_header_value(filter_var($replyTo, FILTER_VALIDATE_EMAIL) !== false ? $replyTo : $bareFrom);
     $headers = [
         "Date: " . gmdate('D, d M Y H:i:s O'),
         "Message-ID: {$messageId}",
         "From: {$fromHeader}",
         "To: {$to}",
+        "Reply-To: {$replyTo}",
         "Subject: {$encodedSubject}",
         'MIME-Version: 1.0',
+        'Auto-Submitted: auto-generated',
+        'X-Auto-Response-Suppress: OOF, AutoReply',
     ];
 
     $attachments = array_values(array_filter($attachments, static fn($a) => is_array($a) && (($a['data'] ?? '') !== '' || ($a['b64'] ?? '') !== '')));

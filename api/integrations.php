@@ -340,9 +340,9 @@ HTML;
                 // Open-tracking pixel in the HTML part only (api/email_tracking.php); the plain part
                 // and the delivery log use the untracked HTML.
                 'to' => $email, 'subject' => $subject, 'body' => $tracked['html'], 'plain' => html_to_plain($body), 'fromName' => $companyName . ' ProctorGuard',
-                // The exam's own document, when one is attached to its emails (best effort here: an
-                // automated invitation still goes out if the file cannot be read; it is logged).
-                'attachments' => exam_attachment_for_mail($pdo, (string)$exam['id'])['attachments'],
+                // No exam attachment: the uploaded file is opt-in per send (ticked by an admin in the
+                // console), and this automated invitation has no such choice. The link is in the email.
+                'attachments' => [],
             ],
             $env['SMTP_SECURE'] ?? '',
             (int)($env['SMTP_TIMEOUT'] ?? 15),

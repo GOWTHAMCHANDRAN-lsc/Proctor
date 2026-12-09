@@ -1,7 +1,7 @@
 // The optional document an exam's emails carry (exam editor → Emails → Attachment). The limits and
 // file types here mirror api/exam_attachments.php, which enforces them again on upload.
 
-/** 5 MB: every recipient's email carries the file. */
+/** 5 MB: when a send attaches it, every recipient's email carries the file. */
 export const EXAM_ATTACHMENT_MAX_BYTES = 5 * 1024 * 1024;
 
 export const EXAM_ATTACHMENT_EXTENSIONS = [
@@ -27,7 +27,7 @@ export const validateExamAttachment = (file: File): string | null => {
   }
   if (file.size === 0) return 'The file is empty.';
   if (file.size > EXAM_ATTACHMENT_MAX_BYTES) {
-    return `The file is ${formatFileSize(file.size)}. Every email carries it, so the limit is 5 MB.`;
+    return `The file is ${formatFileSize(file.size)}. When it is attached, every email carries it, so the limit is 5 MB.`;
   }
   return null;
 };

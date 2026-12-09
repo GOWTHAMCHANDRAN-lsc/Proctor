@@ -20,7 +20,7 @@ import {
 } from '../../services/timezone';
 import { buildExamEmailContent, resolveExamMailTemplate, DEFAULT_INVITE_MESSAGE, DEFAULT_REMINDER_MESSAGE } from '../../services/examEmail';
 import type { ExamMailAttachment, ExamMailTemplate } from '../../types';
-import { ExamEmailsEditor, EmailPreviewFrame, AttachmentNote } from './ExamEmailsEditor';
+import { ExamEmailsEditor, EmailPreviewFrame, AttachFileOption } from './ExamEmailsEditor';
 import { RichTextEditor } from './RichTextEditor';
 import { fileToBase64 } from '../../services/examAttachment';
 
@@ -300,6 +300,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   // Also used (with confirmText) as the plain send confirmation when WhatsApp invitations are on, so
   // the Email / WhatsApp checkboxes can sit next to the send button.
   const [inviteScopeTarget, setInviteScopeTarget] = useState<{ exam: Exam; recipients: ExamRecipient[]; pending: ExamRecipient[]; confirmText?: string } | null>(null);
+  // "Attach <file>" in that dialog: the exam's uploaded file goes with the emails only when ticked.
+  // Reset to unticked every time the dialog opens.
+  const [inviteAttachFile, setInviteAttachFile] = useState(false);
   // WhatsApp copies of invitations/reminders. Nothing is shown unless the server says WhatsApp is ready
   // for that message kind (it ships disabled until .env is configured — see docs/WHATSAPP_SETUP.md).
   const [waStatus, setWaStatus] = useState<WhatsAppStatus | null>(null);
@@ -334,6 +337,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     dirty: boolean;
     error: string | null;
     notice: string | null;
+    /** "Attach <file>": unticked each time the composer opens. */
+    attachFile: boolean;
   } | null>(null);
   
   // Preview State
@@ -343,6 +348,12 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   
   // New Exam State — seeded from the configurable defaults.
   const [newExam, setNewExam] = useState<Partial<Exam>>(buildExamDefaults);
+  // The editor's email file as it will be after saving (stored, just chosen, or about to be removed).
+  const editorAttachment: ExamMailAttachment | null = attachmentDraft === null
+    ? (newExam.mailAttachment ?? null)
+    : 'file' in attachmentDraft
+      ? { name: attachmentDraft.file.name, size: attachmentDraft.file.size, mimeType: attachmentDraft.file.type }
+      : null;
   // Automatic notifications: the rows as stored (by id) and the start time the editor opened with, to
   // tell new/changed rows apart and to re-check relative rows when the start moves. Statuses shown in
   // the editor come from here (refreshed from the server when an exam is opened), not from the draft.
@@ -1269,7 +1280,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         ...(newExam.assignedStudentIds || []),
         ...getStudentIdsForBatchIds(newExam.assignedBatchIds || []),
       ])),
-      autoNotifications: autoNotificationsPayload(newExam.autoNotifications || []),
+      autoNotifications: autoNotificationsPayload(newExam.autoNotifications || [], editorAttachment !== null),
     };
 
     setSavingExam(true);
@@ -1631,7 +1642,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   }, [hasActiveSends, sendDialog, loadActiveSends]);
 
   // Queue a send and open its progress dialog. `confirmed` = the caller already asked "send to N?".
-  const startSend = (exam: Exam, targets: ExamRecipient[], kind: ExamMailKind, channels: { email: boolean; whatsapp: boolean }, override?: { subject?: string; message?: string }, confirmed = false) => {
+  // override.attachFile = the admin ticked "Attach <file>" (the exam's file is never attached otherwise).
+  const startSend = (exam: Exam, targets: ExamRecipient[], kind: ExamMailKind, channels: { email: boolean; whatsapp: boolean }, override?: { subject?: string; message?: string; attachFile?: boolean }, confirmed = false) => {
+    const attachFile = !!override?.attachFile && channels.email && !!exam.mailAttachment;
     setSendDialog({
       examTitle: exam.title,
       autoStart: confirmed,
@@ -1643,7 +1656,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         channels,
         ...(override?.subject !== undefined ? { subject: override.subject } : {}),
         ...(override?.message !== undefined ? { message: override.message } : {}),
-        ...(exam.mailAttachment ? { attachmentName: exam.mailAttachment.name } : {}),
+        attachFile,
+        ...(attachFile && exam.mailAttachment ? { attachmentName: exam.mailAttachment.name } : {}),
       },
     });
   };
@@ -1833,6 +1847,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     // Mixed roster — students were added after the exam went out. Re-mailing everyone would push a
     // duplicate invitation at candidates who may already be sitting the exam, so make it a choice.
     setSendChannels({ email: true, whatsapp: true });
+    setInviteAttachFile(false);
     if (waReadyFor('INVITE')) {
       void loadWaCoverage(exam, recipients);
     }
@@ -1870,6 +1885,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       dirty: false,
       error: null,
       notice: null,
+      attachFile: false,
     });
 
     try {
@@ -1998,7 +2014,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     // The progress dialog asks "send to N?" and then shows the send as it runs. The server renders
     // each email from this subject/message (and builds each invitation's link), so nothing is minted here.
     setMailComposer(null);
-    startSend(composer.exam, targets, composer.kind, channels, { subject: composer.subject, message: composer.message });
+    startSend(composer.exam, targets, composer.kind, channels, { subject: composer.subject, message: composer.message, attachFile: composer.attachFile });
   };
 
   // --- Link Generation & Export ---
@@ -3418,6 +3434,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               loaded={autoLoaded}
               startChanged={autoLoadedStartRef.current !== undefined && autoLoadedStartRef.current !== newExam.startTime}
               convertedLegacy={autoConvertedLegacy}
+              attachment={editorAttachment}
             >
               <div className="border-t border-slate-100 pt-3">
                 <button
@@ -3919,11 +3936,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                sampleLink={sampleExamLink()}
                onChange={mailTemplates => setNewExam(prev => ({ ...prev, mailTemplates }))}
                attachment={{
-                 current: attachmentDraft === null
-                   ? (newExam.mailAttachment ?? null)
-                   : 'file' in attachmentDraft
-                     ? { name: attachmentDraft.file.name, size: attachmentDraft.file.size, mimeType: attachmentDraft.file.type }
-                     : null,
+                 current: editorAttachment,
                  pending: attachmentDraft === null ? null : 'file' in attachmentDraft ? 'upload' : 'remove',
                  onPick: file => setAttachmentDraft({ file }),
                  // Removing a file that was only just chosen simply forgets it.
@@ -4152,7 +4165,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   // preview is rendered from the SAME builder that sends, so what the admin sees is what goes out.
   const renderMailComposer = () => {
     if (!mailComposer) return null;
-    const { exam, kind, subject, message, audience, recipients, loading, saving, error, notice } = mailComposer;
+    const { exam, kind, subject, message, audience, recipients, loading, saving, error, notice, attachFile } = mailComposer;
     const reminder = kind === 'REMINDER';
     const targets = filterByAudience(recipients, audience);
     const sample = targets[0] || recipients[0];
@@ -4292,7 +4305,6 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               <p className="text-xs text-slate-500 mb-2">
                 Preview as <span className="font-medium text-slate-700">{sample?.fullName || 'Sample Student'}</span> — exactly the HTML that will be sent.
               </p>
-              <AttachmentNote attachment={exam.mailAttachment} className="mb-2" />
               <EmailPreviewFrame
                 html={preview.body}
                 title="Composed email preview"
@@ -4310,6 +4322,15 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                   : <>Sending to <span className="font-semibold text-slate-900">{targets.length}</span> of {recipients.length} assigned student{recipients.length === 1 ? '' : 's'}</>}
               </p>
               {!loading && renderChannelOptions(exam, kind, targets)}
+              {!loading && (
+                <AttachFileOption
+                  attachment={exam.mailAttachment}
+                  checked={attachFile}
+                  disabled={!sendChannels.email}
+                  withLink={!reminder}
+                  onChange={checked => setMailComposer(prev => (prev ? { ...prev, attachFile: checked } : prev))}
+                />
+              )}
             </div>
             <div className="flex items-center gap-2">
               <button
@@ -4404,14 +4425,19 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2.5">
                 {renderChannelOptions(inviteScopeTarget.exam, 'INVITE', inviteScopeTarget.confirmText ? inviteScopeTarget.recipients : inviteScopeTarget.pending)}
               </div>
-              {/* Emails only: WhatsApp messages do not carry the document. */}
-              <AttachmentNote attachment={inviteScopeTarget.exam.mailAttachment} />
+              {/* Emails only: WhatsApp messages do not carry the document. Unticked by default. */}
+              <AttachFileOption
+                attachment={inviteScopeTarget.exam.mailAttachment}
+                checked={inviteAttachFile}
+                disabled={!sendChannels.email}
+                onChange={setInviteAttachFile}
+              />
               {inviteScopeTarget.confirmText ? (
                 <button
                   onClick={() => {
                     const target = inviteScopeTarget;
                     setInviteScopeTarget(null);
-                    startSend(target.exam, target.recipients, 'INVITE', channelsFor('INVITE'), undefined, true);
+                    startSend(target.exam, target.recipients, 'INVITE', channelsFor('INVITE'), { attachFile: inviteAttachFile }, true);
                   }}
                   disabled={noChannelFor('INVITE')}
                   className="w-full px-4 py-2.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50"
@@ -4424,7 +4450,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     onClick={() => {
                       const target = inviteScopeTarget;
                       setInviteScopeTarget(null);
-                      startSend(target.exam, target.pending, 'INVITE', channelsFor('INVITE'), undefined, true);
+                      startSend(target.exam, target.pending, 'INVITE', channelsFor('INVITE'), { attachFile: inviteAttachFile }, true);
                     }}
                     disabled={noChannelFor('INVITE')}
                     className="w-full px-4 py-2.5 rounded-lg bg-blue-600 text-white font-medium hover:bg-blue-700 disabled:opacity-50"
@@ -4435,7 +4461,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     onClick={() => {
                       const target = inviteScopeTarget;
                       setInviteScopeTarget(null);
-                      startSend(target.exam, target.recipients, 'INVITE', channelsFor('INVITE'), undefined, true);
+                      startSend(target.exam, target.recipients, 'INVITE', channelsFor('INVITE'), { attachFile: inviteAttachFile }, true);
                     }}
                     disabled={noChannelFor('INVITE')}
                     className="w-full px-4 py-2.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-50"

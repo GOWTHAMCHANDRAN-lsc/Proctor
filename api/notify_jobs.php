@@ -13,8 +13,10 @@ declare(strict_types=1);
  * temporary failures, and records each recipient's outcome. Closing the browser changes nothing.
  *
  * Emails are rendered on the server with api/exam_mail_render.php (the same HTML the console
- * previews) and carry the exam's attachment when it has one (api/exam_attachments.php); WhatsApp
- * goes through whatsapp_send_exam_notice(), i.e. the template in use.
+ * previews). The exam's uploaded file (api/exam_attachments.php) is attached ONLY when the send asked
+ * for it (notification_jobs.attach_file = 1, ticked by the admin for that send or on that automatic
+ * notification); by default emails go without it. WhatsApp goes through whatsapp_send_exam_notice(),
+ * i.e. the template in use.
  *
  * Required by scripts/notify_worker.php for the functions; the HTTP handler at the bottom only runs
  * when this file is the requested script (the notify.php / whatsapp.php pattern).
@@ -49,6 +51,7 @@ function ensure_notify_job_schema(PDO $pdo): void {
       kind             VARCHAR(16) NOT NULL,
       use_email        TINYINT(1) NOT NULL DEFAULT 1,
       use_whatsapp     TINYINT(1) NOT NULL DEFAULT 0,
+      attach_file      TINYINT(1) NOT NULL DEFAULT 0,
       subject_override TEXT NULL,
       message_override MEDIUMTEXT NULL,
       status           VARCHAR(16) NOT NULL DEFAULT 'QUEUED',
@@ -63,6 +66,9 @@ function ensure_notify_job_schema(PDO $pdo): void {
       INDEX idx_notification_jobs_status (status),
       INDEX idx_notification_jobs_exam (company_id, exam_id)
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+    // 1 = the emails of this send carry the exam's uploaded file. Opt-in per send; tables created
+    // before this column existed get it here, and their jobs read as 0 (no attachment).
+    db_add_column_if_missing($pdo, 'notification_jobs', 'attach_file', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER use_whatsapp');
     $pdo->exec("CREATE TABLE IF NOT EXISTS notification_job_items (
       id                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
       job_id             BIGINT UNSIGNED NOT NULL,
@@ -107,9 +113,11 @@ function notify_emails_last_hour(PDO $pdo): int {
 
 /**
  * Queue a send. $studentIds is the audience the admin chose; only students of this company or
- * assigned to the exam are accepted. Returns ['ok' => true, 'jobId' => n] or ['ok' => false, 'error' => ...].
+ * assigned to the exam are accepted. $attachFile = the emails carry the exam's uploaded file (off
+ * unless the admin ticked it); asked for when the exam has no file (or no email is sent) it is
+ * dropped, with a note on the job. Returns ['ok' => true, 'jobId' => n] or ['ok' => false, 'error' => ...].
  */
-function notify_job_create(PDO $pdo, array $env, int $companyId, string $examId, string $kind, array $studentIds, array $channels, ?string $subject, ?string $message, string $actor): array {
+function notify_job_create(PDO $pdo, array $env, int $companyId, string $examId, string $kind, array $studentIds, array $channels, ?string $subject, ?string $message, string $actor, bool $attachFile = false): array {
     ensure_notify_job_schema($pdo);
     $kind = strtoupper(trim($kind));
     if (!in_array($kind, NOTIFY_JOB_KINDS, true)) {
@@ -138,6 +146,12 @@ function notify_job_create(PDO $pdo, array $env, int $companyId, string $examId,
         $useWhatsApp = false;
         $waNote = 'WhatsApp is not set up for this message, so only email is sent.';
     }
+    // Only an email can carry a file, and only one the exam actually has.
+    if ($attachFile && $useEmail && exam_attachment_row_safe($pdo, $examId) === null) {
+        $waNote = trim(($waNote ?? '') . ' This exam has no uploaded file, so the emails are sent without an attachment.');
+        $attachFile = false;
+    }
+    $attachFile = $attachFile && $useEmail;
     $ids = array_values(array_unique(array_filter(array_map(static fn($v) => is_scalar($v) ? trim((string)$v) : '', $studentIds), static fn($v) => $v !== '')));
     if (count($ids) === 0) {
         return ['ok' => false, 'error' => 'No recipients were selected.'];
@@ -161,9 +175,9 @@ function notify_job_create(PDO $pdo, array $env, int $companyId, string $examId,
 
     $pdo->beginTransaction();
     try {
-        $insertJob = $pdo->prepare("INSERT INTO notification_jobs (company_id, exam_id, kind, use_email, use_whatsapp, subject_override, message_override, status, total, note, created_by)
-                                    VALUES (?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?)");
-        $insertJob->execute([$companyId, $examId, $kind, $useEmail ? 1 : 0, $useWhatsApp ? 1 : 0, $subject, $message, $waNote, mb_substr($actor, 0, 255, 'UTF-8')]);
+        $insertJob = $pdo->prepare("INSERT INTO notification_jobs (company_id, exam_id, kind, use_email, use_whatsapp, attach_file, subject_override, message_override, status, total, note, created_by)
+                                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?, ?)");
+        $insertJob->execute([$companyId, $examId, $kind, $useEmail ? 1 : 0, $useWhatsApp ? 1 : 0, $attachFile ? 1 : 0, $subject, $message, $waNote, mb_substr($actor, 0, 255, 'UTF-8')]);
         $insertJob->closeCursor();
         $jobId = (int)$pdo->lastInsertId();
         $total = 0;
@@ -245,6 +259,8 @@ function notify_job_public(PDO $pdo, array $job): array {
         'total' => (int)$job['total'],
         'useEmail' => (bool)$job['use_email'],
         'useWhatsApp' => (bool)$job['use_whatsapp'],
+        // The emails carry the exam's uploaded file (ticked for this send).
+        'attachFile' => (bool)($job['attach_file'] ?? false),
         'email' => ['sent' => (int)($c['email_sent'] ?? 0), 'failed' => (int)($c['email_failed'] ?? 0), 'pending' => $emailPending, 'noEmail' => (int)($c['email_no_email'] ?? 0)],
         'whatsapp' => ['sent' => (int)($c['wa_sent'] ?? 0), 'failed' => (int)($c['wa_failed'] ?? 0), 'pending' => (int)($c['wa_pending'] ?? 0), 'noMobile' => (int)($c['wa_no_mobile'] ?? 0)],
         'reached' => (int)($c['reached'] ?? 0),
@@ -353,9 +369,17 @@ function notify_worker_run(PDO $pdo, array $env, float $budget = 55.0): string {
                     'options' => $existing['options'] ?? null,
                 ];
             }
-            // The exam's attachment, read and encoded once for the whole run. If it exists but cannot
-            // be read, the emails fail with that reason rather than go out without the document.
-            $mailAttachment = $mailExam !== null ? exam_attachment_for_mail($pdo, $examId) : ['attachments' => [], 'error' => null];
+            // The exam's uploaded file, only when this send asked for it (attach_file = 1; a send that
+            // did not never reads the file). Read and encoded once for the whole run. Asked for but
+            // unreadable, or removed from the exam since, the emails fail with that reason rather
+            // than go out without the document the admin chose to include.
+            $mailAttachment = ['attachments' => [], 'error' => null];
+            if ($mailExam !== null && (int)($job['attach_file'] ?? 0) === 1) {
+                $mailAttachment = exam_attachment_for_mail($pdo, $examId);
+                if ($mailAttachment['error'] === null && count($mailAttachment['attachments']) === 0) {
+                    $mailAttachment['error'] = 'This send was to include the exam\'s attachment, but the exam no longer has one. Attach the file again in the Emails section and retry, or send again without the attachment.';
+                }
+            }
             $markInvited = $pdo->prepare('INSERT IGNORE INTO exam_invitations (exam_id, student_id) VALUES (?, ?)');
             $setEmail = $pdo->prepare('UPDATE notification_job_items SET email_status = ?, email_error = ?, email_attempts = ? WHERE id = ?');
             $setWa = $pdo->prepare('UPDATE notification_job_items SET wa_status = ?, wa_error = ? WHERE id = ?');
@@ -629,7 +653,7 @@ function notify_schedule_run(PDO $pdo, array $env): array {
     $grace = (int)NOTIFY_SCHEDULE_GRACE_SECONDS;
     // Unpublished exams' rows are only picked up once they are to be skipped (ended or missed), so a
     // draft exam's rows are not re-read every minute and never crowd out rows that can send.
-    $stmt = $pdo->query("SELECT s.id, s.company_id, s.exam_id, s.kind, s.offset_minutes, s.use_email, s.use_whatsapp,
+    $stmt = $pdo->query("SELECT s.id, s.company_id, s.exam_id, s.kind, s.offset_minutes, s.use_email, s.use_whatsapp, s.attach_file,
                                 e.title, e.status AS exam_status,
                                 {$due} AS due_at,
                                 TIMESTAMPDIFF(SECOND, {$due}, NOW()) AS late_seconds,
@@ -773,7 +797,9 @@ function notify_schedule_run(PDO $pdo, array $env): array {
             $errors = [];
             foreach ($plans as $jobKind => $plan) {
                 try {
-                    $res = notify_job_create($pdo, $env, $companyId, $examId, $jobKind, $plan['ids'], $plan['channels'], null, null, NOTIFY_SCHEDULE_ACTOR);
+                    // The exam's file only when this row has "Attach file" ticked (off by default).
+                    $res = notify_job_create($pdo, $env, $companyId, $examId, $jobKind, $plan['ids'], $plan['channels'], null, null, NOTIFY_SCHEDULE_ACTOR,
+                        (int)($row['attach_file'] ?? 0) === 1);
                 } catch (Throwable $e) {
                     error_log('[notify_schedule] job create failed: ' . $e->getMessage());
                     $res = ['ok' => false, 'error' => 'The send could not be queued.'];
@@ -879,7 +905,9 @@ if ($action === 'CREATE') {
         is_array($payload['studentIds'] ?? null) ? $payload['studentIds'] : [], $channels,
         isset($payload['subject']) && is_string($payload['subject']) ? $payload['subject'] : null,
         isset($payload['message']) && is_string($payload['message']) ? $payload['message'] : null,
-        $actorId
+        $actorId,
+        // Off unless the admin ticked "Attach <file>" for this send.
+        notify_schedule_bool($payload['attachFile'] ?? null, false)
     );
     if (!$result['ok']) {
         json_response(['error' => $result['error'], 'code' => $result['code'] ?? null], ($result['code'] ?? '') === 'ALREADY_SENDING' ? 409 : 400);
@@ -889,8 +917,9 @@ if ($action === 'CREATE') {
         'companyId' => $companyId, 'actorRole' => $actorRole, 'actorId' => $actorId,
         'action' => 'NOTIFY_JOB_CREATE', 'targetType' => 'exam', 'targetId' => (string)$job['exam_id'],
         'message' => ucfirst(strtolower((string)$job['kind'])) . ' send queued for ' . (int)$result['total'] . ' student(s)'
-            . ' (' . implode(' + ', array_filter([(bool)$job['use_email'] ? 'email' : null, (bool)$job['use_whatsapp'] ? 'WhatsApp' : null])) . ')',
-        'metadata' => ['jobId' => (int)$job['id']],
+            . ' (' . implode(' + ', array_filter([(bool)$job['use_email'] ? 'email' : null, (bool)$job['use_whatsapp'] ? 'WhatsApp' : null])) . ')'
+            . ((int)($job['attach_file'] ?? 0) === 1 ? ' with the exam attachment' : ''),
+        'metadata' => ['jobId' => (int)$job['id'], 'attachFile' => (int)($job['attach_file'] ?? 0) === 1],
     ]);
     notify_worker_kick();
     json_response(['ok' => true, 'job' => notify_job_public($pdo, $job)]);

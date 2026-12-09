@@ -17,7 +17,9 @@ export interface SendRequest {
   channels: { email: boolean; whatsapp: boolean };
   subject?: string;
   message?: string;
-  /** Name of the document this exam's emails carry, shown in the confirmation (display only). */
+  /** Attach the exam's uploaded file to the emails (ticked by the admin; off by default). */
+  attachFile?: boolean;
+  /** Name of that file, shown in the confirmation when it is attached (display only). */
   attachmentName?: string;
 }
 
@@ -118,6 +120,7 @@ export const SendProgressDialog: React.FC<SendProgressDialogProps> = ({ request,
         channels: request.channels,
         ...(request.subject !== undefined ? { subject: request.subject } : {}),
         ...(request.message !== undefined ? { message: request.message } : {}),
+        attachFile: !!request.attachFile,
       }));
       finishedRef.current = null;
       setJob(res.job);
@@ -219,7 +222,7 @@ export const SendProgressDialog: React.FC<SendProgressDialogProps> = ({ request,
                 Send this {noun} {via(request.channels)} to{' '}
                 <span className="font-semibold text-slate-900">{request.studentIds.length}</span> student{request.studentIds.length === 1 ? '' : 's'}?
               </p>
-              {request.attachmentName && request.channels.email && (
+              {request.attachFile && request.attachmentName && request.channels.email && (
                 <p className="text-sm text-slate-700 flex items-start gap-1.5">
                   <Paperclip size={14} className="shrink-0 mt-0.5 text-slate-400" aria-hidden="true" />
                   <span>Each email carries the attachment <span className="font-medium text-slate-900 break-all">{request.attachmentName}</span>.</span>
@@ -252,6 +255,11 @@ export const SendProgressDialog: React.FC<SendProgressDialogProps> = ({ request,
                     noEmail > 0 ? `${noEmail} student${noEmail === 1 ? ' has' : 's have'} no email address on file.` : '',
                   ].filter(Boolean).join(' ') || undefined}
                 />
+              )}
+              {job.useEmail && job.attachFile && (
+                <p className="text-xs text-slate-500 flex items-center gap-1.5 -mt-2">
+                  <Paperclip size={12} className="shrink-0" aria-hidden="true" /> Each email carries the exam’s attachment.
+                </p>
               )}
               {job.useWhatsApp && (
                 <Bar

@@ -1194,9 +1194,10 @@ function er_send_invitations(PDO $pdo, array $env, string $examId, string $after
     $useEmail = !empty($channels['email']);
     $useWhatsApp = !empty($channels['whatsapp']) && whatsapp_kind_ready(whatsapp_config($env), 'INVITE');
     $mailExam = exam_mail_exam_by_id($pdo, $examId);
-    // The exam's own document, when one is attached to its emails. Best effort here: the automatic
-    // invitation still goes out if the file cannot be read (exam_attachment_for_mail logs it).
-    $mailAttachments = $useEmail ? exam_attachment_for_mail($pdo, $examId)['attachments'] : [];
+    // The exam's uploaded file is NOT attached here: it is opt-in per send (ticked by an admin in the
+    // console's send dialogs / an automatic notification), and nobody ticks anything for these
+    // automatic invitations. The exam link is in the email.
+    $mailAttachments = [];
     $cfg = er_smtp_config($env);
     $countRemaining = static function (string $cursor) use ($pdo, $examId): int {
         return db_scalar_int($pdo, 'SELECT COUNT(*) FROM exam_assignments ea

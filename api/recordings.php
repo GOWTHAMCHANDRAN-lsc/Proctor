@@ -22,7 +22,12 @@ function storage_root(): string {
 
 function ensure_dir(string $dir): void {
     if (is_dir($dir)) return;
-    if (!@mkdir($dir, 0775, true) && !is_dir($dir)) {
+    // Group-writable (www-data group) so the nightly evidence_retention.php cron, which runs as a
+    // member of that group, can delete expired clips. PHP-FPM's umask 022 would otherwise give 0755.
+    $oldUmask = umask(0002);
+    $ok = @mkdir($dir, 0775, true);
+    umask($oldUmask);
+    if (!$ok && !is_dir($dir)) {
         throw new RuntimeException('Failed to create storage directory.');
     }
 }

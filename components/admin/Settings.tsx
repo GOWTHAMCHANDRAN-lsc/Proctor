@@ -1,10 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Palette, SlidersHorizontal, LayoutGrid, RotateCcw, Upload, Check, Building2, Image as ImageIcon, Trash2, KeyRound, Loader2, MessageCircle, Minus, Send } from 'lucide-react';
+import { Palette, SlidersHorizontal, LayoutGrid, RotateCcw, Upload, Check, AlertCircle, Building2, Image as ImageIcon, Trash2, KeyRound, Loader2, MessageCircle, Minus, Send } from 'lucide-react';
 import { useSettings, isValidHex, DEFAULT_SETTINGS } from '../../services/appSettings';
 import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
 import { UserRole } from '../../types';
 import type { WhatsAppKind, WhatsAppStatus } from '../../types';
 import { WhatsAppTemplateEditor } from './WhatsAppTemplateEditor';
+import { useConfirm } from './Modal';
 
 const ACCENT_PRESETS = [
   { name: 'Google Blue', hex: '#1a73e8' },
@@ -248,11 +249,13 @@ const WhatsAppPanel: React.FC<{ canTest: boolean }> = ({ canTest }) => {
 };
 
 export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
-  const { settings, updateBranding, updateExamDefaults, updateUi, reset } = useSettings();
+  const { settings, updateBranding, updateExamDefaults, updateUi, reset, saveState, retrySave } = useSettings();
   const { branding, examDefaults, ui } = settings;
   const [hexDraft, setHexDraft] = useState(branding.accent);
-  const [savedFlash, setSavedFlash] = useState(false);
   const logoInputRef = useRef<HTMLInputElement>(null);
+  // Inline logo problem (was window.alert) and a confirm dialog in place of window.confirm().
+  const [logoError, setLogoError] = useState('');
+  const [askConfirm, confirmView] = useConfirm();
 
   // Keep the hex text box in step with the saved accent. It was only seeded on mount, so when the
   // company's shared settings arrived from the server afterwards (or another control changed the
@@ -269,7 +272,12 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
 
   const handleResetOwnPassword = async () => {
     if (pwStatus === 'busy') return;
-    if (!confirm('Reset your password? A temporary password will be emailed to your registered address, and your current password will stop working.')) return;
+    if (!(await askConfirm({
+      title: 'Reset your password?',
+      message: 'A temporary password will be emailed to your registered address, and your current password will stop working.',
+      confirmLabel: 'Reset password',
+      danger: true,
+    }))) return;
     setPwStatus('busy');
     setPwMessage('');
     try {
@@ -290,11 +298,6 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
     }
   };
 
-  const flash = () => {
-    setSavedFlash(true);
-    window.setTimeout(() => setSavedFlash(false), 1400);
-  };
-
   const applyHex = (value: string) => {
     setHexDraft(value);
     if (isValidHex(value)) {
@@ -305,16 +308,17 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
   const onLogoFile = (file: File) => {
     // `accept` is only a hint to the file picker — "All files" lets anything through.
     if (!['image/png', 'image/svg+xml', 'image/jpeg'].includes(file.type)) {
-      alert('Logo must be a PNG, SVG or JPEG image.');
+      setLogoError('The logo must be a PNG, SVG or JPEG image.');
       return;
     }
     if (file.size > 512 * 1024) {
-      alert('Logo must be under 512 KB. Use a small PNG/SVG.');
+      setLogoError('The logo must be under 512 KB. Use a small PNG or SVG.');
       return;
     }
     const reader = new FileReader();
-    reader.onload = e => { updateBranding({ logoDataUrl: String(e.target?.result || '') }); flash(); };
-    reader.onerror = () => alert('Could not read that file. Please try another image.');
+    setLogoError('');
+    reader.onload = e => { updateBranding({ logoDataUrl: String(e.target?.result || '') }); };
+    reader.onerror = () => setLogoError('Could not read that file. Please try another image.');
     reader.readAsDataURL(file);
   };
 
@@ -332,6 +336,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
 
   return (
     <div className="space-y-6">
+      {confirmView}
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h2 className="lsc-title">Settings</h2>
@@ -343,13 +348,35 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
         </div>
         {isFullAdmin && (
           <div className="flex items-center gap-2">
-            {savedFlash && (
-              <span className="inline-flex items-center gap-1.5 text-sm text-[var(--lsc-success,#1e8e3e)] font-medium">
-                <Check size={16} /> Saved
-              </span>
-            )}
+            {/* Reflects the server save of the latest change: "Saved" only after it is confirmed. */}
+            <span aria-live="polite" className="inline-flex items-center gap-1.5 text-sm font-medium">
+              {saveState.status === 'saving' && (
+                <span className="inline-flex items-center gap-1.5 text-slate-500"><Loader2 size={15} className="animate-spin" /> Saving…</span>
+              )}
+              {saveState.status === 'saved' && (
+                <span className="inline-flex items-center gap-1.5 text-[var(--lsc-success,#1e8e3e)]"><Check size={16} /> All changes saved</span>
+              )}
+              {saveState.status === 'local' && (
+                <span className="inline-flex items-center gap-1.5 text-slate-500" title="No company workspace is linked to this sign-in, so the change was kept in this browser only.">
+                  <Check size={16} /> Saved in this browser only
+                </span>
+              )}
+              {saveState.status === 'error' && (
+                <span role="alert" title={saveState.error} className="inline-flex flex-wrap items-center gap-1.5 text-rose-700">
+                  <AlertCircle size={16} /> Couldn't save your changes.
+                  <button type="button" onClick={retrySave} className="font-semibold underline hover:text-rose-800">Retry</button>
+                </span>
+              )}
+            </span>
             <button
-              onClick={() => { if (confirm('Reset all settings to defaults?')) { reset(); setHexDraft(DEFAULT_SETTINGS.branding.accent); } }}
+              onClick={async () => {
+                if (await askConfirm({
+                  title: 'Reset all settings to defaults?',
+                  message: 'Branding, exam defaults and workspace preferences go back to the built-in values for everyone in this company workspace.',
+                  confirmLabel: 'Reset settings',
+                  danger: true,
+                })) { reset(); setHexDraft(DEFAULT_SETTINGS.branding.accent); }
+              }}
               className="px-4 py-2 lsc-button-ghost text-sm inline-flex items-center gap-2"
             >
               <RotateCcw size={15} /> Reset
@@ -365,10 +392,10 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
           <div className="space-y-4">
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <Field label="Application name">
-                <input className={inputCls} value={branding.appName} onChange={e => { updateBranding({ appName: e.target.value }); flash(); }} placeholder="LSC Exam Proctor" />
+                <input className={inputCls} value={branding.appName} onChange={e => { updateBranding({ appName: e.target.value }); }} placeholder="LSC Exam Proctor" />
               </Field>
               <Field label="Short name / initials" hint="Shown in the logo badge.">
-                <input className={inputCls} maxLength={4} value={branding.shortName} onChange={e => { updateBranding({ shortName: e.target.value.toUpperCase() }); flash(); }} placeholder="LSC" />
+                <input className={inputCls} maxLength={4} value={branding.shortName} onChange={e => { updateBranding({ shortName: e.target.value.toUpperCase() }); }} placeholder="LSC" />
               </Field>
             </div>
 
@@ -381,7 +408,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                     title={p.name}
                     aria-label={`Accent colour: ${p.name}`}
                     aria-pressed={branding.accent.toLowerCase() === p.hex.toLowerCase()}
-                    onClick={() => { applyHex(p.hex); flash(); }}
+                    onClick={() => { applyHex(p.hex); }}
                     className={`h-8 w-8 rounded-full border-2 transition-transform hover:scale-110 ${branding.accent.toLowerCase() === p.hex.toLowerCase() ? 'border-slate-900' : 'border-white shadow'}`}
                     style={{ backgroundColor: p.hex }}
                   />
@@ -390,7 +417,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                   <input
                     type="color"
                     value={isValidHex(branding.accent) ? branding.accent : '#1a73e8'}
-                    onChange={e => { applyHex(e.target.value); flash(); }}
+                    onChange={e => { applyHex(e.target.value); }}
                     aria-label="Pick a custom accent colour"
                     className="h-8 w-10 rounded border border-slate-200 bg-white cursor-pointer p-0.5"
                   />
@@ -423,11 +450,12 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                   <Upload size={15} /> Upload
                 </button>
                 {branding.logoDataUrl && (
-                  <button onClick={() => { updateBranding({ logoDataUrl: null }); flash(); }} className="px-3 py-2 text-sm text-slate-500 hover:text-red-600 inline-flex items-center gap-1.5">
+                  <button onClick={() => { updateBranding({ logoDataUrl: null }); }} className="px-3 py-2 text-sm text-slate-500 hover:text-red-600 inline-flex items-center gap-1.5">
                     <Trash2 size={15} /> Remove
                   </button>
                 )}
               </div>
+              {logoError && <p role="alert" className="mt-2 text-xs text-rose-700">{logoError}</p>}
             </Field>
           </div>
         </Section>
@@ -440,7 +468,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                 {(['comfortable', 'compact'] as const).map(d => (
                   <button
                     key={d}
-                    onClick={() => { updateUi({ density: d }); flash(); }}
+                    onClick={() => { updateUi({ density: d }); }}
                     className={`rounded-lg border px-4 py-3 text-sm font-medium capitalize transition-colors ${ui.density === d ? 'border-[var(--lsc-primary)] bg-[var(--lsc-primary-50)] text-[var(--lsc-primary)]' : 'border-slate-200 text-slate-600 hover:border-slate-300'}`}
                   >
                     {d}
@@ -449,7 +477,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
               </div>
             </Field>
             <Field label="Rows per page" hint="Default page size for long tables.">
-              <select className={inputCls} value={ui.pageSize} onChange={e => { updateUi({ pageSize: num(e.target.value, 25) }); flash(); }}>
+              <select className={inputCls} value={ui.pageSize} onChange={e => { updateUi({ pageSize: num(e.target.value, 25) }); }}>
                 {[10, 25, 50, 100].map(n => <option key={n} value={n}>{n} rows</option>)}
               </select>
             </Field>
@@ -465,23 +493,23 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
           <div className="space-y-4">
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
               <Field label="Duration (min)">
-                <input type="number" min={1} className={inputCls} value={examDefaults.durationMinutes} onChange={e => { updateExamDefaults({ durationMinutes: num(e.target.value, 60) }); flash(); }} />
+                <input type="number" min={1} className={inputCls} value={examDefaults.durationMinutes} onChange={e => { updateExamDefaults({ durationMinutes: num(e.target.value, 60) }); }} />
               </Field>
               <Field label="Pass %">
-                <input type="number" min={0} max={100} className={inputCls} value={examDefaults.passPercent} onChange={e => { updateExamDefaults({ passPercent: num(e.target.value, 40, 0, 100) }); flash(); }} />
+                <input type="number" min={0} max={100} className={inputCls} value={examDefaults.passPercent} onChange={e => { updateExamDefaults({ passPercent: num(e.target.value, 40, 0, 100) }); }} />
               </Field>
               <Field label="Tab switch limit">
-                <input type="number" min={0} className={inputCls} value={examDefaults.tabSwitchLimit} onChange={e => { updateExamDefaults({ tabSwitchLimit: num(e.target.value, 3) }); flash(); }} />
+                <input type="number" min={0} className={inputCls} value={examDefaults.tabSwitchLimit} onChange={e => { updateExamDefaults({ tabSwitchLimit: num(e.target.value, 3) }); }} />
               </Field>
               <Field label="Reconnect limit">
-                <input type="number" min={0} className={inputCls} value={examDefaults.reconnectLimit} onChange={e => { updateExamDefaults({ reconnectLimit: num(e.target.value, 3) }); flash(); }} />
+                <input type="number" min={0} className={inputCls} value={examDefaults.reconnectLimit} onChange={e => { updateExamDefaults({ reconnectLimit: num(e.target.value, 3) }); }} />
               </Field>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <Toggle label="Camera required" checked={examDefaults.cameraRequired} onChange={v => { updateExamDefaults({ cameraRequired: v }); flash(); }} />
-              <Toggle label="Microphone required" checked={examDefaults.microphoneRequired} onChange={v => { updateExamDefaults({ microphoneRequired: v }); flash(); }} />
-              <Toggle label="Fullscreen enforced" checked={examDefaults.fullScreenEnforced} onChange={v => { updateExamDefaults({ fullScreenEnforced: v }); flash(); }} />
-              <Toggle label="Show results to student" checked={examDefaults.showResults} onChange={v => { updateExamDefaults({ showResults: v }); flash(); }} />
+              <Toggle label="Camera required" checked={examDefaults.cameraRequired} onChange={v => { updateExamDefaults({ cameraRequired: v }); }} />
+              <Toggle label="Microphone required" checked={examDefaults.microphoneRequired} onChange={v => { updateExamDefaults({ microphoneRequired: v }); }} />
+              <Toggle label="Fullscreen enforced" checked={examDefaults.fullScreenEnforced} onChange={v => { updateExamDefaults({ fullScreenEnforced: v }); }} />
+              <Toggle label="Show results to student" checked={examDefaults.showResults} onChange={v => { updateExamDefaults({ showResults: v }); }} />
             </div>
             <Field label="Violation limits" hint="Allowed events before action is taken.">
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
@@ -492,7 +520,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                       type="number" min={0}
                       className={inputCls}
                       value={examDefaults.violationLimits[k]}
-                      onChange={e => { updateExamDefaults({ violationLimits: { ...examDefaults.violationLimits, [k]: num(e.target.value, 0) } }); flash(); }}
+                      onChange={e => { updateExamDefaults({ violationLimits: { ...examDefaults.violationLimits, [k]: num(e.target.value, 0) } }); }}
                     />
                   </div>
                 ))}
@@ -506,7 +534,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                     type="number" min={1} max={60}
                     className={inputCls}
                     value={examDefaults.gazeAwaySeconds}
-                    onChange={e => { updateExamDefaults({ gazeAwaySeconds: num(e.target.value, 9, 0, 60) }); flash(); }}
+                    onChange={e => { updateExamDefaults({ gazeAwaySeconds: num(e.target.value, 9, 0, 60) }); }}
                   />
                 </div>
                 <div>
@@ -515,7 +543,7 @@ export const Settings: React.FC<{ role?: UserRole }> = ({ role }) => {
                     type="number" min={1} max={60}
                     className={inputCls}
                     value={examDefaults.audioSeconds}
-                    onChange={e => { updateExamDefaults({ audioSeconds: num(e.target.value, 2, 0, 60) }); flash(); }}
+                    onChange={e => { updateExamDefaults({ audioSeconds: num(e.target.value, 2, 0, 60) }); }}
                   />
                 </div>
               </div>

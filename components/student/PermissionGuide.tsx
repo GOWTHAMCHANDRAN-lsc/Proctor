@@ -336,6 +336,21 @@ export const PermissionGuide: React.FC<PermissionGuideProps> = ({
                   : <><ShieldCheck size={18} /> Allow &amp; Continue</>}
           </button>
 
+          {/* Help next to Try Again: the computer's own privacy settings can block the browser even
+              after "Allow" (text only, so the candidate never has to leave this page). */}
+          {denied && (
+            <details className="mt-3 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600">
+              <summary className="cursor-pointer font-medium text-slate-700">Still not working? How to allow the camera, microphone and screen</summary>
+              <ul className="mt-2 space-y-1.5 list-disc pl-5">
+                <li><strong>In the browser:</strong> use the icon in the address bar (or the site settings) to set Camera{needsMicrophone ? ', Microphone' : ''} to <strong>Allow</strong>, then reload the page.</li>
+                <li><strong>Windows:</strong> Settings → Privacy &amp; security → Camera{needsMicrophone ? ' / Microphone' : ''} → turn on access for apps and for your browser.</li>
+                <li><strong>Mac:</strong> System Settings → Privacy &amp; Security → Camera{needsMicrophone ? ', Microphone' : ''}{needsScreen ? ' and Screen Recording' : ''} → switch your browser on, then quit and reopen the browser.</li>
+                {needsScreen && <li><strong>Screen sharing:</strong> pick <strong>Entire screen</strong> in the share window — a single window or tab is not accepted.</li>}
+                <li>Still stuck? Contact the person who sent you the exam link and tell them what you see on this screen.</li>
+              </ul>
+            </details>
+          )}
+
           {device.isMobile && (
             <p className="text-xs text-slate-400 text-center mt-3">
               Tip: keep this browser tab open and don’t lock your phone during the exam.

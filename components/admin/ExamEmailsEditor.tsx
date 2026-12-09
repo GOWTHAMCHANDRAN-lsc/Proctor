@@ -347,6 +347,8 @@ export const ExamEmailsEditor: React.FC<{
           </h3>
           <p className="text-xs text-slate-500 mt-1">
             Customise the invitation and reminder candidates receive for this exam. Saved with the exam.
+            {' '}This is the main copy of the text: the Invite / Remind buttons, automatic notifications and the send
+            dialog all start from it.
           </p>
         </div>
         <div role="tablist" aria-label="Email type" className="inline-flex self-start p-1 rounded-xl bg-slate-100 border border-slate-200">
@@ -381,7 +383,7 @@ export const ExamEmailsEditor: React.FC<{
               </p>
               <p className="text-[11px] text-slate-600 mt-1">
                 <span className="font-semibold">It is not sent automatically.</span> This file is kept ready; tick
-                “Attach” when sending (Notify, Reminder / Mail Composer or an automatic notification) to include it.
+                “Attach” when sending (Invite, Remind / the send dialog or an automatic notification) to include it.
               </p>
             </div>
             <input

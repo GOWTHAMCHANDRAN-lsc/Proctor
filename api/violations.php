@@ -50,7 +50,10 @@ function violation_snapshot_to_file(string $dataUrl, int $companyId, int $sessio
     $rel = 'evidence/' . $companyId . '/' . gmdate('Ym') . '/' . $sessionId . '-' . bin2hex(random_bytes(8)) . '.' . $ext;
     $abs = pg_storage_dir() . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
     $dir = dirname($abs);
-    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+    $oldUmask = umask(0002);   // group-writable, like recordings.php ensure_dir()
+    $made = is_dir($dir) || @mkdir($dir, 0775, true);
+    umask($oldUmask);
+    if (!$made && !is_dir($dir)) {
         error_log('[violations] cannot create ' . $dir . '; storing the snapshot in the database');
         return null;
     }

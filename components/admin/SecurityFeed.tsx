@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertOctagon, Radio, Search, Users, ShieldAlert, TrendingUp, User } from 'lucide-react';
-import { apiGet, apiPost } from '../../services/api';
+import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
+import { LoadErrorBanner, LoadErrorState, LoadingState, NoticeBar, isShowableLoadError, loadErrorText, type Notice } from './Feedback';
+import { useConfirm } from './Modal';
 import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, formatEpisodeDuration } from '../../services/violationEpisodes';
 import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
@@ -54,6 +56,14 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
   const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
   // Drops responses that arrive after the screen was closed.
   const mountedRef = useRef(true);
+  // Distinct loading / error states so a failed load never reads as "no alerts yet".
+  const [alertsLoaded, setAlertsLoaded] = useState(false);
+  const [alertsError, setAlertsError] = useState('');
+  const [requestsLoaded, setRequestsLoaded] = useState(false);
+  const [requestsError, setRequestsError] = useState('');
+  // Confirm dialog + inline notice in place of window.confirm() / window.alert().
+  const [askConfirm, confirmView] = useConfirm();
+  const [requestNotice, setRequestNotice] = useState<Notice | null>(null);
 
   const loadAlerts = async () => {
     try {
@@ -63,8 +73,10 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       if (mountedRef.current && data?.violations) {
         setAlerts(data.violations);
       }
+      if (mountedRef.current) { setAlertsError(''); setAlertsLoaded(true); }
     } catch (e) {
       console.error('Failed to load violations:', e);
+      if (mountedRef.current && isShowableLoadError(e)) setAlertsError(loadErrorText(e));
     }
   };
 
@@ -74,8 +86,10 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       if (mountedRef.current && data?.requests) {
         setAccessRequests(data.requests);
       }
+      if (mountedRef.current) { setRequestsError(''); setRequestsLoaded(true); }
     } catch (e) {
       console.error('Failed to load access requests:', e);
+      if (mountedRef.current && isShowableLoadError(e)) setRequestsError(loadErrorText(e));
     }
   };
 
@@ -307,8 +321,14 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
   const handleAccessDecision = async (requestId: number, decision: 'GRANTED' | 'REVOKED') => {
     if (requestBusyId !== null) return;
     // A decision is final in this UI (both buttons lock once the request leaves PENDING), so make a
-    // stray click on Revoke — which sits right next to Grant — recoverable.
-    if (decision === 'REVOKED' && !window.confirm('Revoke this access request? The student will not be allowed to continue with this request.')) return;
+    // stray click on Deny — which sits right next to Grant — recoverable.
+    if (decision === 'REVOKED' && !(await askConfirm({
+      title: 'Deny this request?',
+      message: 'The student will not be allowed to continue with this request. This decision cannot be changed here afterwards.',
+      confirmLabel: 'Deny request',
+      danger: true,
+    }))) return;
+    setRequestNotice(null);
     setRequestBusyId(requestId);
     try {
       await apiPost('access_requests.php', {
@@ -320,7 +340,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       await loadAccessRequests();
     } catch (e) {
       console.error('Failed to review access request:', e);
-      alert('Failed to update request status.');
+      setRequestNotice({ tone: 'error', text: `Couldn't update the request. ${getApiErrorMessage(e, 'Please try again.')}` });
     } finally {
       setRequestBusyId(null);
     }
@@ -330,6 +350,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
 
   return (
     <div className="space-y-6">
+      {confirmView}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="lsc-title flex items-center gap-2">
@@ -404,7 +425,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
           </div>
           <div className="mt-3 flex flex-wrap gap-2">
             {analysis.topTypes.length === 0 && (
-              <span className="text-xs text-slate-400">No data yet</span>
+              <span className="text-xs text-slate-400">{!alertsLoaded ? (alertsError ? 'Unavailable' : 'Loading…') : 'No data yet'}</span>
             )}
             {analysis.topTypes.map(([type, count]) => (
               <span key={type} className="text-[11px] px-2 py-1 rounded-full bg-slate-100 text-slate-600 border border-slate-200">
@@ -427,7 +448,9 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
         </div>
         <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
           {examStats.length === 0 && (
-            <div className="text-xs text-slate-400">No exam alerts yet.</div>
+            <div className="text-xs text-slate-400">
+              {alertsError && alertsSorted.length === 0 ? "Couldn't load alerts — see the feed below." : !alertsLoaded ? 'Loading…' : 'No exam alerts yet.'}
+            </div>
           )}
           {examPaging.pageItems.map(entry => {
             const isActive = selectedExamId === entry.exam.id;
@@ -461,8 +484,16 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
           </span>
         </div>
         <div className="space-y-3 max-h-[380px] overflow-y-auto">
+          {requestNotice && <NoticeBar notice={requestNotice} onClose={() => setRequestNotice(null)} />}
+          {requestsError && requestsSorted.length > 0 && (
+            <LoadErrorBanner text={`Couldn't refresh access requests — showing the last loaded list. ${requestsError}`} onRetry={() => { void loadAccessRequests(); }} />
+          )}
           {requestsSorted.length === 0 && (
-            <p className="text-xs text-slate-400">No access requests yet.</p>
+            requestsError
+              ? <LoadErrorState what="access requests" detail={requestsError} onRetry={() => { void loadAccessRequests(); }} className="py-6" />
+              : !requestsLoaded
+                ? <LoadingState label="Loading access requests…" className="py-6" />
+                : <p className="text-xs text-slate-400">No access requests yet.</p>
           )}
           {requestPaging.pageItems.map(request => {
             const student = students.find(s => s.id === request.studentId);
@@ -487,7 +518,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                         ? 'bg-teal-100 text-teal-700 border-teal-200'
                         : 'bg-rose-100 text-rose-700 border-rose-200'
                   }`}>
-                    {request.status}
+                    {request.status === 'REVOKED' ? 'DENIED' : request.status}
                   </span>
                 </div>
                 {request.reason && (
@@ -521,7 +552,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                   <div className="mt-2 flex flex-wrap gap-1">
                     {typeEntries.map(([type, count]) => (
                       <span key={type} className="text-[10px] px-2 py-1 rounded-full border border-slate-200 bg-slate-50 text-slate-600">
-                        {type.replace(/_/g, ' ')}: {count}
+                        {violationDisplayLabel(type)}: {count}
                       </span>
                     ))}
                   </div>
@@ -530,16 +561,16 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                   <button
                     onClick={() => handleAccessDecision(request.id, 'GRANTED')}
                     disabled={!pending || requestBusyId === request.id || (request.requestType === 'DEVICE_CHANGE' && currentAdminRole !== 'SUPER_ADMIN')}
-                    className="px-3 py-1.5 rounded border border-teal-200 text-teal-700 text-xs font-semibold hover:bg-teal-50 disabled:opacity-60"
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-teal-200 text-teal-700 text-xs font-semibold hover:bg-teal-50 disabled:opacity-60"
                   >
-                    Grant Access
+                    Grant
                   </button>
                   <button
                     onClick={() => handleAccessDecision(request.id, 'REVOKED')}
                     disabled={!pending || requestBusyId === request.id || (request.requestType === 'DEVICE_CHANGE' && currentAdminRole !== 'SUPER_ADMIN')}
-                    className="px-3 py-1.5 rounded border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-60"
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg border border-rose-200 text-rose-700 text-xs font-semibold hover:bg-rose-50 disabled:opacity-60"
                   >
-                    Revoke Access
+                    Deny
                   </button>
                 </div>
                 {request.requestType === 'DEVICE_CHANGE' && currentAdminRole !== 'SUPER_ADMIN' && (
@@ -617,6 +648,9 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
             <span className="text-xs font-mono text-slate-500">REAL-TIME</span>
           </div>
           <div className="p-4 space-y-4 max-h-[640px] overflow-y-auto">
+            {alertsError && alertsSorted.length > 0 && (
+              <LoadErrorBanner text={`Couldn't refresh the feed — showing the last loaded alerts. ${alertsError}`} onRetry={() => { void loadAlerts(); }} />
+            )}
             {feedPaging.pageItems.map(alert => {
               const student = students.find(s => s.id === alert.studentId);
               const exam = exams.find(e => e.id === alert.examId);
@@ -705,11 +739,17 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
               );
             })}
             {filtered.length === 0 && (
-              <p className="text-xs text-slate-400 text-center py-6">
-                {alertsSorted.length > 0 && (search.trim() || selectedStudentId || selectedExamId)
-                  ? 'No alerts match the current filters.'
-                  : 'No security alerts yet.'}
-              </p>
+              alertsError && alertsSorted.length === 0 ? (
+                <LoadErrorState what="security alerts" detail={alertsError} onRetry={() => { void loadAlerts(); }} />
+              ) : !alertsLoaded ? (
+                <LoadingState label="Loading security alerts…" />
+              ) : (
+                <p className="text-xs text-slate-400 text-center py-6">
+                  {alertsSorted.length > 0 && (search.trim() || selectedStudentId || selectedExamId)
+                    ? 'No alerts match the current filters.'
+                    : 'No security alerts yet.'}
+                </p>
+              )
             )}
           </div>
           <Pagination state={feedPaging} label="alerts" />

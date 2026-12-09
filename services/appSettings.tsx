@@ -1,5 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
-import { apiGet, apiPost } from './api';
+import { ApiError, apiGet, apiPost, getApiErrorMessage } from './api';
 
 // ---------------------------------------------------------------------------
 // App settings — the single source of truth for admin-configurable branding,
@@ -165,13 +165,18 @@ export const fetchServerSettings = async (): Promise<AppSettings | null> => {
   return null;
 };
 
+// Throws on failure so the Settings screen can say "Couldn't save" instead of a false "Saved".
+// localStorage already holds the latest either way.
 const saveServerSettings = async (settings: AppSettings): Promise<void> => {
-  try {
-    await apiPost('settings.php', { settings });
-  } catch {
-    // best-effort; localStorage already holds the latest
-  }
+  await apiPost('settings.php', { settings });
 };
+
+/**
+ * Where the latest change stands. 'saving' covers the debounce wait too; 'local' = no company scope,
+ * so the change was only kept in this browser.
+ */
+export type SettingsSaveStatus = 'idle' | 'saving' | 'saved' | 'error' | 'local';
+export interface SettingsSaveState { status: SettingsSaveStatus; error?: string }
 
 /** Push branding + density into the live document so every screen reflects it. */
 export const applyTheme = (settings: AppSettings) => {
@@ -208,6 +213,10 @@ interface SettingsContextValue {
   reset: () => void;
   /** Pull the company-shared settings from the server (call after login). */
   syncFromServer: () => Promise<void>;
+  /** Status of the latest change's server save (shown on the Settings screen). */
+  saveState: SettingsSaveState;
+  /** Save the current settings to the server again (after a failed save). */
+  retrySave: () => void;
 }
 
 const SettingsContext = createContext<SettingsContextValue | null>(null);
@@ -215,6 +224,24 @@ const SettingsContext = createContext<SettingsContextValue | null>(null);
 export const SettingsProvider: React.FC<{ children: React.ReactNode; applyDensity?: boolean }> = ({ children, applyDensity = true }) => {
   const [settings, setSettingsState] = useState<AppSettings>(() => loadSettings());
   const saveTimer = useRef<number | null>(null);
+  const [saveState, setSaveState] = useState<SettingsSaveState>({ status: 'idle' });
+  // Only the newest save may report its outcome (an older, slower request must not flip the status).
+  const saveSeq = useRef(0);
+  const latestRef = useRef<AppSettings>(settings);
+
+  const runServerSave = useCallback((next: AppSettings) => {
+    const seq = ++saveSeq.current;
+    setSaveState({ status: 'saving' });
+    saveServerSettings(next).then(
+      () => { if (seq === saveSeq.current) setSaveState({ status: 'saved' }); },
+      (e: unknown) => {
+        if (seq !== saveSeq.current) return;
+        // A 401 is handled by the API layer (soft logout) — nothing useful to show here.
+        if (e instanceof ApiError && e.status === 401) { setSaveState({ status: 'idle' }); return; }
+        setSaveState({ status: 'error', error: getApiErrorMessage(e, 'Please check your connection and try again.') });
+      },
+    );
+  }, []);
 
   const applyLocal = useCallback((next: AppSettings) => {
     if (applyDensity) {
@@ -233,18 +260,31 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode; applyDensit
   // commit: apply locally + cache immediately, then debounce-save to the server.
   const commit = useCallback((next: AppSettings, remote = true) => {
     setSettingsState(next);
+    latestRef.current = next;
     persist(next);
     applyLocal(next);
     if (remote && hasCompanyScope()) {
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
-      saveTimer.current = window.setTimeout(() => { void saveServerSettings(next); }, 600);
+      // Pending (debounced) counts as saving: "Saved" only ever follows a confirmed server save.
+      saveSeq.current += 1;
+      setSaveState({ status: 'saving' });
+      saveTimer.current = window.setTimeout(() => { runServerSave(next); }, 600);
+    } else if (remote) {
+      setSaveState({ status: 'local' });
     }
-  }, [applyLocal]);
+  }, [applyLocal, runServerSave]);
+
+  const retrySave = useCallback(() => {
+    if (!hasCompanyScope()) return;
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    runServerSave(latestRef.current);
+  }, [runServerSave]);
 
   const syncFromServer = useCallback(async () => {
     const server = await fetchServerSettings();
     if (server) {
       setSettingsState(server);
+      latestRef.current = server;
       persist(server);
       applyLocal(server);
     }
@@ -266,7 +306,9 @@ export const SettingsProvider: React.FC<{ children: React.ReactNode; applyDensit
     updateUi: patch => commit({ ...settings, ui: { ...settings.ui, ...patch } }),
     reset: () => commit(DEFAULT_SETTINGS),
     syncFromServer,
-  }), [settings, commit, syncFromServer]);
+    saveState,
+    retrySave,
+  }), [settings, commit, syncFromServer, saveState, retrySave]);
 
   return <SettingsContext.Provider value={value}>{children}</SettingsContext.Provider>;
 };
@@ -284,6 +326,8 @@ export const useSettings = (): SettingsContextValue => {
       updateUi: () => {},
       reset: () => {},
       syncFromServer: async () => {},
+      saveState: { status: 'idle' },
+      retrySave: () => {},
     };
   }
   return ctx;

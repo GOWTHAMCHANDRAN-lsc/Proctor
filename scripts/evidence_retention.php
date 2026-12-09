@@ -5,7 +5,7 @@ declare(strict_types=1);
  * Evidence retention: deletes old evidence clips and timeline snapshots (exam recording mode
  * "Evidence clips", stored under storage/recordings/_evidence by api/recordings.php).
  *
- *   EVIDENCE_RETENTION_DAYS  (default 30)  clips + snapshots older than this are deleted ...
+ *   EVIDENCE_RETENTION_DAYS  (default 90)  clips + snapshots older than this are deleted ...
  *   FLAGGED_RETENTION_DAYS   (default 90)  ... except for attempts with a COUNTED violation, which
  *                                          are kept this long instead.
  *   RECORDING_RETENTION_DAYS (default unset = never)
@@ -17,7 +17,7 @@ declare(strict_types=1);
  * Values are read from the process environment first, then from .env.
  *
  * Usage:  php scripts/evidence_retention.php [--dry-run] [--verbose]
- * Cron:   17 3 * * *  www-data  /usr/bin/php /srv/apps/proctor/scripts/evidence_retention.php >> /srv/apps/proctor/storage/recordings/_recheck_logs/retention.log 2>&1
+ * Cron (gokul's crontab): 30 2 * * *  /usr/bin/php /srv/apps/proctor/scripts/evidence_retention.php >> /srv/apps/proctor/storage/logs/evidence_retention.log 2>&1
  */
 
 if (PHP_SAPI !== 'cli') {
@@ -59,7 +59,7 @@ function retention_log(string $msg): void {
     fwrite(STDOUT, '[' . gmdate('Y-m-d H:i:s') . 'Z] ' . $msg . "\n");
 }
 
-$evidenceDays = retention_days('EVIDENCE_RETENTION_DAYS', 30);
+$evidenceDays = retention_days('EVIDENCE_RETENTION_DAYS', 90);
 $flaggedDays = max((int)$evidenceDays, (int)retention_days('FLAGGED_RETENTION_DAYS', 90));
 $recordingDays = retention_days('RECORDING_RETENTION_DAYS', null);
 

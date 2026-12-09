@@ -23,6 +23,9 @@ import type { ExamMailAttachment, ExamMailTemplate } from '../../types';
 import { ExamEmailsEditor, EmailPreviewFrame, AttachFileOption } from './ExamEmailsEditor';
 import { RichTextEditor } from './RichTextEditor';
 import { fileToBase64 } from '../../services/examAttachment';
+import { useNotices } from './Feedback';
+import { useConfirm, useDialogA11y } from './Modal';
+import { MoreMenu } from './MoreMenu';
 
 // A student resolved as the target of one exam's mail run.
 // attemptStatus / attemptCount come from the server's exam_sessions aggregate and drive the Mail
@@ -191,16 +194,28 @@ interface ExamManagerProps {
   onUpdateExams: React.Dispatch<React.SetStateAction<Exam[]>>;
   onUpdateStudents?: React.Dispatch<React.SetStateAction<Student[]>>;
   role?: UserRole;
+  /** Super admin: the company picked in the global "Active Company" switcher (Layout). */
+  activeCompanyId?: number | null;
 }
 
-export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents, exams: propExams, onUpdateExams: propOnUpdateExams, onUpdateStudents: propOnUpdateStudents, role }) => {
+export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents, exams: propExams, onUpdateExams: propOnUpdateExams, onUpdateStudents: propOnUpdateStudents, role, activeCompanyId = null }) => {
   const { settings } = useSettings();
   const isSuperAdmin = role === UserRole.SUPER_ADMIN;
+  // In-app notices and confirm dialogs in place of window.alert() / window.confirm().
+  const [notify, noticeView] = useNotices();
+  const [askConfirm, confirmView] = useConfirm();
 
-  // Super admin operates across every tenant: it keeps its own per-company exam/student list and
-  // a company selector. A regular admin stays bound to its own company via props + request headers.
+  // Super admin operates across every tenant: it keeps its own per-company exam/student list,
+  // scoped to the company chosen in the global "Active Company" switcher (there is no second picker
+  // on this screen). A regular admin stays bound to its own company via props + request headers.
   const [companies, setCompanies] = useState<CompanyDirectoryRecord[]>([]);
-  const [selectedCompanyId, setSelectedCompanyId] = useState<number | ''>('');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<number | ''>(() => (isSuperAdmin && activeCompanyId ? activeCompanyId : ''));
+  // Follow the global switcher (App also remounts this screen on a company switch; this keeps the
+  // two in step even if that ever changes).
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    setSelectedCompanyId(activeCompanyId ? activeCompanyId : '');
+  }, [isSuperAdmin, activeCompanyId]);
   const [superExams, setSuperExams] = useState<Exam[]>([]);
   const [superStudents, setSuperStudents] = useState<Student[]>([]);
   const [superExamsLoading, setSuperExamsLoading] = useState(false);
@@ -329,7 +344,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   // Exam card → Delivery report (EmailReportDialog): who was emailed, opened, clicked, started, finished.
   const [reportExam, setReportExam] = useState<{ id: string; title: string } | null>(null);
   const [activeSends, setActiveSends] = useState<Record<string, NotifyJob>>({});
-  // In-app message for the send flow (replaces alert()).
+  // In-app message for the send flow (replaces notify()).
   const [sendNotice, setSendNotice] = useState<string | null>(null);
   // Students already counted as invited per job, so a retry doesn't subtract them twice.
   const countedReachedRef = useRef<Record<number, number>>({});
@@ -606,7 +621,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
 
 
-  // Super admin: load the company list for the selector, and default to the first company.
+  // Super admin: load the company list (only used to show the active company's name).
   useEffect(() => {
     if (!isSuperAdmin) return;
     let cancelled = false;
@@ -616,7 +631,6 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         if (cancelled) return;
         const list = data?.companies || [];
         setCompanies(list);
-        setSelectedCompanyId(current => (current === '' ? (list[0]?.id ?? '') : current));
       } catch (e) {
         console.error('Failed to load companies:', e);
       }
@@ -692,6 +706,24 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [showMailPreview, mailComposer, inviteScopeTarget, deleteTarget, deleteBusy, bankPickerOpen, bankAdding]);
+
+  // Dialog focus handling (focus moves in, Tab stays inside, focus returns to the opener on close).
+  // Escape is handled by the effect above, so the hook is given no close callback.
+  const bankPickerDialogRef = useRef<HTMLDivElement | null>(null);
+  const mailPreviewDialogRef = useRef<HTMLDivElement | null>(null);
+  const composerDialogRef = useRef<HTMLDivElement | null>(null);
+  const sendNoticeDialogRef = useRef<HTMLDivElement | null>(null);
+  const inviteScopeDialogRef = useRef<HTMLDivElement | null>(null);
+  const deleteDialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(bankPickerDialogRef, bankPickerOpen);
+  useDialogA11y(mailPreviewDialogRef, showMailPreview);
+  useDialogA11y(composerDialogRef, !!mailComposer);
+  useDialogA11y(sendNoticeDialogRef, !!sendNotice);
+  useDialogA11y(inviteScopeDialogRef, !!inviteScopeTarget);
+  useDialogA11y(deleteDialogRef, !!deleteTarget);
+  // "Delete permanently" is a second step inside the remove dialog (no extra browser confirm on top).
+  const [deleteConfirmStep, setDeleteConfirmStep] = useState(false);
+  useEffect(() => { setDeleteConfirmStep(false); }, [deleteTarget]);
 
   // Batch Assign State
   const studentBatchInputRef = useRef<HTMLInputElement>(null);
@@ -822,20 +854,20 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
   const handleAddManualQuestion = () => {
     if (!manualQ.text.trim()) {
-      alert("Please enter the question text.");
+      notify("Please enter the question text.");
       return;
     }
 
     // Marks are stored as INT and graded all-or-nothing, so 0, negatives, blanks (NaN) and fractions
     // (silently truncated server-side, desyncing the exam's total) are rejected up front.
     if (!Number.isInteger(manualQ.marks) || manualQ.marks < 1) {
-      alert("Marks must be a whole number of at least 1.");
+      notify("Marks must be a whole number of at least 1.");
       return;
     }
 
     const built = buildQuestionByType();
     if (built.error) {
-      alert(built.error);
+      notify(built.error);
       return;
     }
 
@@ -965,8 +997,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     if (t === QuestionType.MCQ || t === QuestionType.MULTI_SELECT) {
       const multi = t === QuestionType.MULTI_SELECT;
       return (
-        <div className="space-y-2">
-          <label className="block text-xs text-slate-500">Options — mark the correct {multi ? 'answers' : 'answer'}</label>
+        <div role="group" aria-labelledby="exam-grp-options-mark-the-correct-multi-a" className="space-y-2">
+          <p id="exam-grp-options-mark-the-correct-multi-a" className="block text-xs text-slate-500">Options — mark the correct {multi ? 'answers' : 'answer'}</p>
           {manualQ.options.map((opt, i) => (
             <div key={i} className="flex items-center gap-2">
               <input
@@ -1005,8 +1037,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       const labels = t === QuestionType.TRUE_FALSE ? ['True', 'False'] : ['Yes', 'No'];
       return (
         <div className="space-y-2">
-          <label className="block text-xs text-slate-500">Correct answer</label>
-          <div className="flex gap-4">
+          <p id="exam-grp-correct-answer" className="block text-xs text-slate-500">Correct answer</p>
+          <div role="group" aria-labelledby="exam-grp-correct-answer" className="flex gap-4">
             {labels.map((lbl, i) => (
               <label key={i} className="flex items-center gap-2 text-sm">
                 <input type="radio" name="tfyn-correct" checked={manualQ.correctIdx === i} onChange={() => setManualQ({ ...manualQ, correctIdx: i })} />
@@ -1020,8 +1052,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
     if (t === QuestionType.FILL_BLANK) {
       return (
-        <div className="space-y-2">
-          <label className="block text-xs text-slate-500">Accepted answers — one row per blank, comma-separate alternates (case-insensitive)</label>
+        <div role="group" aria-labelledby="exam-grp-accepted-answers-one-row-per-bla" className="space-y-2">
+          <p id="exam-grp-accepted-answers-one-row-per-bla" className="block text-xs text-slate-500">Accepted answers — one row per blank, comma-separate alternates (case-insensitive)</p>
           {manualQ.blanks.map((b, i) => (
             <div key={i} className="flex items-center gap-2">
               <span className="text-xs text-slate-400 w-14">Blank {i + 1}</span>
@@ -1038,12 +1070,12 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       return (
         <div className="flex gap-4">
           <div className="flex-1">
-            <label className="block text-xs text-slate-500 mb-1">Correct value</label>
-            <input type="number" step="any" className={inputCls} value={manualQ.numericValue} onChange={e => setManualQ({ ...manualQ, numericValue: e.target.value })} />
+            <label htmlFor="exam-correct-value" className="block text-xs text-slate-500 mb-1">Correct value</label>
+            <input id="exam-correct-value" type="number" step="any" className={inputCls} value={manualQ.numericValue} onChange={e => setManualQ({ ...manualQ, numericValue: e.target.value })} />
           </div>
           <div className="flex-1">
-            <label className="block text-xs text-slate-500 mb-1">± Tolerance (optional)</label>
-            <input type="number" step="any" min="0" className={inputCls} placeholder="Exact" value={manualQ.numericTolerance} onChange={e => setManualQ({ ...manualQ, numericTolerance: e.target.value })} />
+            <label htmlFor="exam-tolerance-optional" className="block text-xs text-slate-500 mb-1">± Tolerance (optional)</label>
+            <input id="exam-tolerance-optional" type="number" step="any" min="0" className={inputCls} placeholder="Exact" value={manualQ.numericTolerance} onChange={e => setManualQ({ ...manualQ, numericTolerance: e.target.value })} />
           </div>
         </div>
       );
@@ -1052,8 +1084,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     if (t === QuestionType.DATE) {
       return (
         <div>
-          <label className="block text-xs text-slate-500 mb-1">Correct date</label>
-          <input type="date" className={inputCls} value={manualQ.dateValue} onChange={e => setManualQ({ ...manualQ, dateValue: e.target.value })} />
+          <label htmlFor="exam-correct-date" className="block text-xs text-slate-500 mb-1">Correct date</label>
+          <input id="exam-correct-date" type="date" className={inputCls} value={manualQ.dateValue} onChange={e => setManualQ({ ...manualQ, dateValue: e.target.value })} />
         </div>
       );
     }
@@ -1061,16 +1093,16 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     if (t === QuestionType.TIME) {
       return (
         <div>
-          <label className="block text-xs text-slate-500 mb-1">Correct time</label>
-          <input type="time" className={inputCls} value={manualQ.timeValue} onChange={e => setManualQ({ ...manualQ, timeValue: e.target.value })} />
+          <label htmlFor="exam-correct-time" className="block text-xs text-slate-500 mb-1">Correct time</label>
+          <input id="exam-correct-time" type="time" className={inputCls} value={manualQ.timeValue} onChange={e => setManualQ({ ...manualQ, timeValue: e.target.value })} />
         </div>
       );
     }
 
     if (t === QuestionType.MATCHING) {
       return (
-        <div className="space-y-2">
-          <label className="block text-xs text-slate-500">Match pairs — each left item pairs with the right item on the same row (shuffled for the candidate)</label>
+        <div role="group" aria-labelledby="exam-grp-match-pairs-each-left-item-pairs" className="space-y-2">
+          <p id="exam-grp-match-pairs-each-left-item-pairs" className="block text-xs text-slate-500">Match pairs — each left item pairs with the right item on the same row (shuffled for the candidate)</p>
           {manualQ.matchLeft.map((l, i) => (
             <div key={i} className="flex items-center gap-2">
               <input type="text" className={inputCls} placeholder={`Left ${i + 1}`} value={l} onChange={e => updateListField('matchLeft', i, e.target.value)} />
@@ -1086,8 +1118,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
     if (t === QuestionType.ORDERING) {
       return (
-        <div className="space-y-2">
-          <label className="block text-xs text-slate-500">Items — enter them in the CORRECT order (shuffled for the candidate)</label>
+        <div role="group" aria-labelledby="exam-grp-items-enter-them-in-the-correct-" className="space-y-2">
+          <p id="exam-grp-items-enter-them-in-the-correct-" className="block text-xs text-slate-500">Items — enter them in the CORRECT order (shuffled for the candidate)</p>
           {manualQ.orderItems.map((it, i) => (
             <div key={i} className="flex items-center gap-2">
               <span className="text-xs text-slate-400 w-5">{i + 1}.</span>
@@ -1104,8 +1136,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       const buckets = manualQ.dragBuckets;
       return (
         <div className="space-y-3">
-          <div className="space-y-2">
-            <label className="block text-xs text-slate-500">Buckets / drop zones</label>
+          <div role="group" aria-labelledby="exam-grp-buckets-drop-zones" className="space-y-2">
+            <p id="exam-grp-buckets-drop-zones" className="block text-xs text-slate-500">Buckets / drop zones</p>
             {buckets.map((b, i) => (
               <div key={i} className="flex items-center gap-2">
                 <input type="text" className={inputCls} placeholder={`Bucket ${i + 1}`} value={b} onChange={e => updateListField('dragBuckets', i, e.target.value)} />
@@ -1114,8 +1146,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
             ))}
             <button type="button" className="text-xs text-blue-600 hover:underline" onClick={() => addListItem('dragBuckets')}>+ Add bucket</button>
           </div>
-          <div className="space-y-2">
-            <label className="block text-xs text-slate-500">Items — pick the correct bucket for each</label>
+          <div role="group" aria-labelledby="exam-grp-items-pick-the-correct-bucket-fo" className="space-y-2">
+            <p id="exam-grp-items-pick-the-correct-bucket-fo" className="block text-xs text-slate-500">Items — pick the correct bucket for each</p>
             {manualQ.dragItems.map((it, i) => (
               <div key={i} className="flex items-center gap-2">
                 <input type="text" className={inputCls} placeholder={`Item ${i + 1}`} value={it} onChange={e => updateListField('dragItems', i, e.target.value)} />
@@ -1242,32 +1274,32 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     if (savingExam) return;
     if (!newExam.questions?.length) return;
     if (!newExam.title?.trim()) {
-        alert("Please enter an exam title.");
+        notify("Please enter an exam title.");
         return;
     }
     if (isSuperAdmin && !effectiveCompanyId) {
-        alert("Select a company first to create or edit an exam.");
+        notify("Select a company in the Active Company switcher first to create or edit an exam.");
         return;
     }
     if (!Number.isFinite(newExam.startTime) || !Number.isFinite(newExam.endTime)) {
-        alert("Please set a valid start and end time.");
+        notify("Please set a valid start and end time.");
         return;
     }
     if (newExam.startTime! >= newExam.endTime!) {
-        alert("End time must be after start time");
+        notify("End time must be after start time");
         return;
     }
     // The API rejects duration <= 0 (and truncates fractions), which used to surface only as the
     // generic "Failed to save" alert.
     const durationNum = Number(newExam.durationMinutes);
     if (!Number.isInteger(durationNum) || durationNum < 1) {
-        alert("Duration must be a whole number of minutes (at least 1).");
+        notify("Duration must be a whole number of minutes (at least 1).");
         return;
     }
     if (newExam.lateEntryEnabled) {
         const lateNum = Number(newExam.lateEntryMinutes);
         if (!Number.isInteger(lateNum) || lateNum < LATE_ENTRY_MIN_MINUTES || lateNum > LATE_ENTRY_MAX_MINUTES) {
-            alert(`Late entry grace period must be a whole number of minutes between ${LATE_ENTRY_MIN_MINUTES} and ${LATE_ENTRY_MAX_MINUTES}.`);
+            notify(`Late entry grace period must be a whole number of minutes between ${LATE_ENTRY_MIN_MINUTES} and ${LATE_ENTRY_MAX_MINUTES}.`);
             return;
         }
     }
@@ -1278,7 +1310,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       loaded: autoLoaded, startChanged: autoLoadedStartRef.current !== undefined && autoLoadedStartRef.current !== newExam.startTime,
     });
     if (autoProblems.length > 0) {
-        alert(`Please fix the automatic notifications before saving:\n\n${autoProblems.join('\n')}`);
+        notify(`Please fix the automatic notifications before saving:\n\n${autoProblems.join('\n')}`);
         return;
     }
 
@@ -1351,14 +1383,14 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       });
     } catch (e) {
       console.error(e);
-      alert(`Failed to save exam: ${apiErrorMessage(e, 'the server did not accept the request. Please try again.')}`);
+      notify(`Failed to save exam: ${apiErrorMessage(e, 'the server did not accept the request. Please try again.')}`);
       return;
     } finally {
       setSavingExam(false);
     }
 
     resetForm();
-    if (attachmentProblem) alert(attachmentProblem);
+    if (attachmentProblem) notify(attachmentProblem);
   };
 
   const handleEditExam = (exam: Exam) => {
@@ -1478,9 +1510,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   };
 
   // Cancel used to drop every unsaved edit (a whole question paper) on a single misclick.
-  const handleCancelEdit = () => {
+  const handleCancelEdit = async () => {
     if ((JSON.stringify(newExam) !== editorSnapshotRef.current || attachmentDraft !== null)
-      && !confirm('Discard your unsaved changes to this exam?')) return;
+      && !(await askConfirm({ title: 'Discard unsaved changes?', message: 'Your changes to this exam have not been saved and will be lost.', confirmLabel: 'Discard changes', cancelLabel: 'Keep editing', danger: true }))) return;
     resetForm();
   };
 
@@ -1564,7 +1596,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       onUpdateExams(prev => [savedExam, ...prev]);
     } catch (e) {
       console.error(e);
-      alert(`Failed to duplicate exam: ${apiErrorMessage(e, 'please try again.')}`);
+      notify(`Failed to duplicate exam: ${apiErrorMessage(e, 'please try again.')}`);
     } finally {
       setDuplicatingId(null);
     }
@@ -1586,7 +1618,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       onUpdateExams(prev => prev.map(e => (e.id === deleteTarget.id ? { ...e, status: 'ARCHIVED' } : e)));
     } catch (e) {
       console.error('Failed to archive exam:', e);
-      alert(`Failed to archive exam: ${apiErrorMessage(e, 'please try again.')}`);
+      notify(`Failed to archive exam: ${apiErrorMessage(e, 'please try again.')}`);
     } finally {
       setDeleteBusy(false);
       setDeleteTarget(null);
@@ -1596,15 +1628,15 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   const handlePermanentDeleteExam = async () => {
     if (!deleteTarget || deleteBusy) return;
     // exam_sessions (and through them session_answers / violation_logs) are ON DELETE CASCADE from
-    // exams, so this wipes every candidate's attempt and result for the exam — irreversibly.
-    if (!confirm(`Permanently delete "${deleteTarget.title}"?\n\nThis also erases every candidate attempt, answer, violation log and result recorded for this exam. It cannot be undone — choose Archive instead to keep them.`)) return;
+    // exams, so this wipes every candidate's attempt and result for the exam — irreversibly. The
+    // remove dialog asks for that explicitly (its "Delete permanently" step) before calling this.
     setDeleteBusy(true);
     try {
       await apiPost('exams.php', withCompany({ action: 'DELETE', id: deleteTarget.id, permanent: true }));
       onUpdateExams(prev => prev.filter(e => e.id !== deleteTarget.id));
     } catch (e) {
       console.error('Failed to delete exam permanently:', e);
-      alert(`Failed to delete exam permanently: ${apiErrorMessage(e, 'please try again.')}`);
+      notify(`Failed to delete exam permanently: ${apiErrorMessage(e, 'please try again.')}`);
     } finally {
       setDeleteBusy(false);
       setDeleteTarget(null);
@@ -1943,18 +1975,20 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
   // Closing (X / Cancel / Escape) used to drop an edited subject/message without a word, while
   // switching kinds below already asked first — ask on close too. Not while a save/mint is running.
-  const closeComposer = () => {
+  const confirmDiscardEmail = () => askConfirm({ title: 'Discard unsaved changes?', message: 'Your changes to this email have not been saved and will be lost.', confirmLabel: 'Discard changes', cancelLabel: 'Keep editing', danger: true });
+  const closeComposer = async () => {
     if (!mailComposer || mailComposer.saving) return;
-    if (mailComposer.dirty && !confirm('Discard your unsaved changes to this email?')) return;
+    if (mailComposer.dirty && !(await confirmDiscardEmail())) return;
     setMailComposer(null);
   };
 
   // Switching between Invitation and Reminder swaps in that kind's template. Unsaved edits would be
   // lost, so confirm first.
-  const switchComposerKind = (kind: ExamMailKind) => {
+  const switchComposerKind = async (kind: ExamMailKind) => {
+    if (!mailComposer || mailComposer.kind === kind) return;
+    if (mailComposer.dirty && !(await confirmDiscardEmail())) return;
     setMailComposer(prev => {
       if (!prev || prev.kind === kind) return prev;
-      if (prev.dirty && !confirm('Discard your unsaved changes to this email?')) return prev;
       const tpl = resolveExamMailTemplate(prev.exam, kind === 'REMINDER');
       return { ...prev, kind, subject: tpl.subject, message: tpl.message, dirty: false, notice: null };
     });
@@ -1999,7 +2033,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   const resetComposerTemplate = async () => {
     const composer = mailComposer;
     if (!composer) return;
-    if (!confirm('Reset this email back to the built-in default text?')) return;
+    if (!(await askConfirm({ title: 'Reset to the default text?', message: 'This email goes back to the built-in default subject and message. The design set in the Emails section is kept.', confirmLabel: 'Reset text' }))) return;
     setMailComposer(prev => (prev ? { ...prev, saving: true, notice: null, error: null } : prev));
     try {
       // Resets the TEXT only; a design saved in the exam editor (colour, blocks…) is kept.
@@ -2070,14 +2104,14 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       targetStudents = await resolveRecipients(exam, true);
     } catch (e: any) {
       console.error(e);
-      alert(apiErrorMessage(e, 'Failed to generate exam links for export.'));
+      notify(apiErrorMessage(e, 'Failed to generate exam links for export.'));
       return;
     } finally {
       setExportingLinksId(null);
     }
 
     if (targetStudents.length === 0) {
-      alert('No recipients found for this exam. Assign students or batches first.');
+      notify('No recipients found for this exam. Assign students or batches first.');
       return;
     }
 
@@ -2245,7 +2279,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     try {
       data = JSON.parse(text);
     } catch (e) {
-      alert('Invalid JSON file.');
+      notify('Invalid JSON file.');
       return;
     }
     const list = Array.isArray(data) ? data : [data];
@@ -2334,7 +2368,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     }
     // Report per-exam failures — they used to be swallowed into a bare "No exams imported."
     const failedNote = failed.length > 0 ? `\n\nFailed (${failed.length}):\n${failed.slice(0, 10).join('\n')}` : '';
-    alert(created.length > 0 ? `Imported ${created.length} exams.${failedNote}` : `No exams imported.${failedNote}`);
+    notify(created.length > 0 ? `Imported ${created.length} exams.${failedNote}` : `No exams imported.${failedNote}`, created.length > 0 && failed.length === 0 ? 'success' : 'error');
   };
 
   // --- Batch Student Upload Logic ---
@@ -2376,9 +2410,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       const newAssignment = Array.from(new Set([...(newExam.assignedStudentIds || []), ...foundIds]));
       
       setNewExam(prev => ({ ...prev, assignedStudentIds: newAssignment }));
-      alert(`Batch Assignment Complete:\n- ${foundIds.length} students matched and selected.\n- ${notFoundCount} rows did not match existing students.`);
+      notify(`Batch assignment complete:\n- ${foundIds.length} students matched and selected.\n- ${notFoundCount} rows did not match existing students.`, notFoundCount > 0 ? 'info' : 'success');
     }).catch(() => {
-      alert('Failed to read file. Please re-save as UTF-8 or Windows-1252.');
+      notify('Failed to read file. Please re-save as UTF-8 or Windows-1252.');
     });
     if (studentBatchInputRef.current) studentBatchInputRef.current.value = '';
   };
@@ -2391,7 +2425,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       const { rows, errors } = parseStudentCsv(text);
 
       if (rows.length === 0) {
-        alert(`No valid student rows found.${errors.length ? `\n${errors.join('\n')}` : ''}`);
+        notify(`No valid student rows found.${errors.length ? `\n${errors.join('\n')}` : ''}`);
         return;
       }
 
@@ -2455,9 +2489,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       ];
       if (errors.length > 0) summary.push(`Skipped rows: ${errors.length}`);
       if (createErrors.length > 0) summary.push(`Create errors: ${createErrors.length}`);
-      alert(summary.join('\n'));
+      notify(summary.join('\n'), errors.length > 0 || createErrors.length > 0 ? 'info' : 'success');
     }).catch(() => {
-      alert('Failed to read file. Please re-save as UTF-8 or Windows-1252.');
+      notify('Failed to read file. Please re-save as UTF-8 or Windows-1252.');
     });
     if (studentCreateInputRef.current) studentCreateInputRef.current.value = '';
   };
@@ -2510,26 +2544,27 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
         return (
             <div className="fixed inset-0 z-[100] bg-white">
-                <div className="absolute top-4 right-20 z-[110]">
-                    <div className="bg-amber-100 text-amber-800 px-4 py-2 rounded-full font-bold text-sm border border-amber-200 shadow-sm flex items-center gap-2">
-                       <Eye size={16} /> Admin Preview Mode
-                    </div>
-                </div>
-                <div className="absolute top-4 right-4 z-[110]">
-                    <button 
+                {noticeView}
+                {/* Bottom-centre: it used to sit at the top right, on top of the exam header's timer and
+                    status pills. The exam's Previous / Next buttons sit at the left and right edges. */}
+                <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-[110] flex items-center gap-2 rounded-full border border-amber-200 bg-amber-100/95 py-1 pl-4 pr-1 shadow-lg">
+                    <span className="text-amber-800 font-bold text-sm flex items-center gap-2 whitespace-nowrap">
+                       <Eye size={16} aria-hidden="true" /> Admin preview
+                    </span>
+                    <button
+                       type="button"
                        onClick={() => setShowPreview(false)}
-                       className="bg-slate-900 text-white p-2 rounded-full hover:bg-slate-700 shadow-lg transition-colors"
-                       title="Exit Preview"
-                       aria-label="Exit preview"
+                       className="inline-flex items-center gap-1.5 bg-slate-900 text-white pl-2 pr-3 py-1.5 rounded-full text-sm font-semibold hover:bg-slate-700 transition-colors"
+                       title="Exit preview"
                     >
-                       <XCircle size={24} />
+                       <XCircle size={18} aria-hidden="true" /> Exit preview
                     </button>
                 </div>
                 <ExamTake 
                     exam={previewExam} 
                     student={previewStudent} 
                     onFinish={() => {
-                        alert("Preview Finished. In a real session, results would be submitted.");
+                        notify("Preview finished. In a real session, the answers would be submitted.", 'info');
                         setShowPreview(false);
                     }} 
                 />
@@ -2549,6 +2584,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
     return (
       <>
+      {noticeView}
+      {confirmView}
       <div className="space-y-6">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
           <h2 className="lsc-title">{newExam.id ? 'Edit Exam' : 'Create New Exam'}</h2>
@@ -2579,8 +2616,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               <h3 className="font-semibold text-slate-800">Exam Details</h3>
               
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Status</label>
-                <select 
+                <label htmlFor="exam-status" className="block text-sm font-medium text-slate-700 mb-1">Status</label>
+                <select id="exam-status" 
                   className={`w-full px-3 py-2 border rounded-lg outline-none bg-white font-medium ${
                     newExam.status === 'PUBLISHED' ? 'text-teal-700 border-teal-200 bg-teal-50' :
                     newExam.status === 'DRAFT' ? 'text-orange-700 border-orange-200 bg-orange-50' : 'text-slate-700'
@@ -2595,8 +2632,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1">Title</label>
-                <input 
+                <label htmlFor="exam-title" className="block text-sm font-medium text-slate-700 mb-1">Title</label>
+                <input id="exam-title" 
                   type="text" 
                   className="w-full px-3 py-2 border rounded-lg outline-none"
                   value={newExam.title}
@@ -2607,10 +2644,11 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               
               {/* Schedule */}
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
-                    <Clock size={14} /> Timezone
+                <label htmlFor="exam-timezone" className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
+                    <Clock size={14} aria-hidden="true" /> Timezone
                 </label>
                 <select
+                  id="exam-timezone"
                   className="w-full px-3 py-2 border rounded-lg outline-none text-sm bg-white"
                   value={resolveExamTimezone(newExam.timezone)}
                   onChange={e => {
@@ -2643,10 +2681,11 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
               <div className="grid grid-cols-1 gap-4">
                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
-                        <Calendar size={14} /> Start Time
+                    <label htmlFor="exam-start-time" className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
+                        <Calendar size={14} aria-hidden="true" /> Start Time
                     </label>
                     <input
+                      id="exam-start-time"
                       type="datetime-local"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
                       value={zonedInputValue(newExam.startTime, resolveExamTimezone(newExam.timezone))}
@@ -2660,10 +2699,11 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     />
                  </div>
                  <div>
-                    <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
-                        <Calendar size={14} /> End Time
+                    <label htmlFor="exam-end-time" className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
+                        <Calendar size={14} aria-hidden="true" /> End Time
                     </label>
                     <input
+                      id="exam-end-time"
                       type="datetime-local"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
                       value={zonedInputValue(newExam.endTime, resolveExamTimezone(newExam.timezone))}
@@ -2676,8 +2716,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">Late Entry</label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
+                <p id="exam-grp-late-entry" className="block text-sm font-medium text-slate-700 mb-2">Late Entry</p>
+                <div role="group" aria-labelledby="exam-grp-late-entry" className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-2">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.lateEntryEnabled ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                         <input
@@ -2741,10 +2781,11 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
-                    <Clock size={14} /> Duration (mins)
+                <label htmlFor="exam-duration" className="block text-sm font-medium text-slate-700 mb-1 flex items-center gap-1">
+                    <Clock size={14} aria-hidden="true" /> Duration (mins)
                 </label>
                 <input
+                  id="exam-duration"
                   type="number"
                   min="1"
                   step="1"
@@ -2755,8 +2796,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">At the End Time</label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <p id="exam-grp-at-the-end-time" className="block text-sm font-medium text-slate-700 mb-2">At the End Time</p>
+                <div role="group" aria-labelledby="exam-grp-at-the-end-time" className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.endAtExamClose ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                         <input
@@ -2778,8 +2819,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">Results Visibility</label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <p id="exam-grp-results-visibility" className="block text-sm font-medium text-slate-700 mb-2">Results Visibility</p>
+                <div role="group" aria-labelledby="exam-grp-results-visibility" className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.showResults ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                         <input 
@@ -2799,8 +2840,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">Candidate Feedback</label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <p id="exam-grp-candidate-feedback" className="block text-sm font-medium text-slate-700 mb-2">Candidate Feedback</p>
+                <div role="group" aria-labelledby="exam-grp-candidate-feedback" className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.feedbackEnabled !== false ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                         <input
@@ -2820,9 +2861,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">Pass Percentage</label>
+                <label htmlFor="exam-pass-percentage" className="block text-sm font-medium text-slate-700 mb-2">Pass Percentage</label>
                 <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
-                  <input
+                  <input id="exam-pass-percentage"
                     type="number"
                     min="0"
                     max="100"
@@ -2840,10 +2881,10 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2 flex items-center gap-1">
-                    <Award size={14} /> Certification
-                </label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <p id="exam-grp-certification" className="block text-sm font-medium text-slate-700 mb-2 flex items-center gap-1">
+                    <Award size={14} aria-hidden="true" /> Certification
+                </p>
+                <div role="group" aria-labelledby="exam-grp-certification" className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.certificateEnabled ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                         <input
@@ -2863,8 +2904,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2">Question Pools / Sections</label>
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <p id="exam-grp-question-pools-sections" className="block text-sm font-medium text-slate-700 mb-2">Question Pools / Sections</p>
+                <div role="group" aria-labelledby="exam-grp-question-pools-sections" className="bg-slate-50 p-3 rounded-lg border border-slate-200">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                     <div className={`w-9 h-5 rounded-full relative transition-colors ${useSections ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                       <input
@@ -2911,8 +2952,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                           />
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             <div>
-                              <label className="block text-[10px] text-slate-500 mb-1">Question Limit</label>
-                              <input
+                              <label htmlFor={`exam-question-limit-${section.id}`} className="block text-[10px] text-slate-500 mb-1">Question Limit</label>
+                              <input id={`exam-question-limit-${section.id}`}
                                 type="number"
                                 min="0"
                                 className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -2924,8 +2965,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                               />
                               <p className="text-[10px] text-slate-400 mt-1">0 means all questions in this section. Add a whole bank and set e.g. 25 — with Randomize order on, each candidate gets 25 random ones.</p>
                             </div>
-                            <div>
-                              <label className="block text-[10px] text-slate-500 mb-1">Shuffle Questions</label>
+                            <div role="group" aria-labelledby={`exam-grp-shuffle-questions-${section.id}`}>
+                              <p id={`exam-grp-shuffle-questions-${section.id}`} className="block text-[10px] text-slate-500 mb-1">Shuffle Questions</p>
                               <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                                 <div className={`w-9 h-5 rounded-full relative transition-colors ${section.shuffleQuestions ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                                   <input
@@ -2945,8 +2986,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                           </div>
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                             <div>
-                              <label className="block text-[10px] text-slate-500 mb-1">Section Time (mins)</label>
-                              <input
+                              <label htmlFor={`exam-section-time-mins-${section.id}`} className="block text-[10px] text-slate-500 mb-1">Section Time (mins)</label>
+                              <input id={`exam-section-time-mins-${section.id}`}
                                 type="number"
                                 min="0"
                                 className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -2958,8 +2999,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                               />
                               <p className="text-[10px] text-slate-400 mt-1">0 uses the global exam timer.</p>
                             </div>
-                            <div>
-                              <label className="block text-[10px] text-slate-500 mb-1">Lock On Complete</label>
+                            <div role="group" aria-labelledby={`exam-grp-lock-on-complete-${section.id}`}>
+                              <p id={`exam-grp-lock-on-complete-${section.id}`} className="block text-[10px] text-slate-500 mb-1">Lock On Complete</p>
                               <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                                 <div className={`w-9 h-5 rounded-full relative transition-colors ${section.lockOnComplete ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'}`}>
                                   <input
@@ -3025,11 +3066,11 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
               {/* Question Limit & Shuffling */}
               <div>
-                <label className="block text-sm font-medium text-slate-700 mb-2 flex items-center gap-1">
-                    <ListOrdered size={14} /> Question Order & Limits
-                </label>
-                
-                <div className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-3">
+                <p id="exam-grp-question-order" className="block text-sm font-medium text-slate-700 mb-2 flex items-center gap-1">
+                    <ListOrdered size={14} aria-hidden="true" /> Question Order & Limits
+                </p>
+
+                <div role="group" aria-labelledby="exam-grp-question-order" className="bg-slate-50 p-3 rounded-lg border border-slate-200 space-y-3">
                   <label className="flex items-center gap-2 text-sm text-slate-700 cursor-pointer">
                       <div className={`w-9 h-5 rounded-full relative transition-colors ${newExam.shuffleQuestions ? 'bg-[var(--lsc-primary)]' : 'bg-slate-300'} ${useSections ? 'opacity-50' : ''}`}>
                         <input 
@@ -3235,8 +3276,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     { key: 'mobile', label: 'Mobile Phone', hint: 'iPhone & Android phones', icon: <Smartphone size={18} /> },
                   ];
                   return (
-                    <div className="pt-1">
-                      <label className="text-sm text-slate-700 font-medium block mb-1">Allowed Devices</label>
+                    <div role="group" aria-labelledby="exam-grp-allowed-devices" className="pt-1">
+                      <p id="exam-grp-allowed-devices" className="text-sm text-slate-700 font-medium block mb-1">Allowed Devices</p>
                       <p className="text-[10px] text-slate-500 mb-3">
                         Uncheck a device type to stop candidates from taking this exam on it. At least one must stay selected.
                       </p>
@@ -3280,8 +3321,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Reconnect Attempts</label>
-                    <input
+                    <label htmlFor="exam-reconnect-attempts" className="text-sm text-slate-700 font-medium block mb-1">Reconnect Attempts</label>
+                    <input id="exam-reconnect-attempts"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3294,8 +3335,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                   </div>
                   {!isUnproctored && (<>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Tab Switch Limit</label>
-                    <input
+                    <label htmlFor="exam-tab-switch-limit" className="text-sm text-slate-700 font-medium block mb-1">Tab Switch Limit</label>
+                    <input id="exam-tab-switch-limit"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3313,8 +3354,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     </p>
                   </div>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Camera Violation Limit</label>
-                    <input
+                    <label htmlFor="exam-camera-violation-limit" className="text-sm text-slate-700 font-medium block mb-1">Camera Violation Limit</label>
+                    <input id="exam-camera-violation-limit"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3335,8 +3376,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     </p>
                   </div>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Microphone Violation Limit</label>
-                    <input
+                    <label htmlFor="exam-microphone-violation-limit" className="text-sm text-slate-700 font-medium block mb-1">Microphone Violation Limit</label>
+                    <input id="exam-microphone-violation-limit"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3357,8 +3398,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     </p>
                   </div>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Fullscreen Exit Limit</label>
-                    <input
+                    <label htmlFor="exam-fullscreen-exit-limit" className="text-sm text-slate-700 font-medium block mb-1">Fullscreen Exit Limit</label>
+                    <input id="exam-fullscreen-exit-limit"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3379,8 +3420,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     </p>
                   </div>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Copy/Paste Limit</label>
-                    <input
+                    <label htmlFor="exam-copy-paste-limit" className="text-sm text-slate-700 font-medium block mb-1">Copy/Paste Limit</label>
+                    <input id="exam-copy-paste-limit"
                       type="number"
                       min="0"
                       className="w-full px-3 py-2 border rounded-lg outline-none text-sm"
@@ -3405,8 +3446,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 {!isUnproctored && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-4">
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Gaze Away Sensitivity (sec)</label>
-                    <input
+                    <label htmlFor="exam-gaze-away-sensitivity-sec" className="text-sm text-slate-700 font-medium block mb-1">Gaze Away Sensitivity (sec)</label>
+                    <input id="exam-gaze-away-sensitivity-sec"
                       type="number"
                       min="1"
                       max="60"
@@ -3428,8 +3469,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     </p>
                   </div>
                   <div>
-                    <label className="text-sm text-slate-700 font-medium block mb-1">Talking Sensitivity (sec)</label>
-                    <input
+                    <label htmlFor="exam-talking-sensitivity-sec" className="text-sm text-slate-700 font-medium block mb-1">Talking Sensitivity (sec)</label>
+                    <input id="exam-talking-sensitivity-sec"
                       type="number"
                       min="1"
                       max="60"
@@ -3471,7 +3512,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 </p>
                 <p>
                   <span className="font-semibold text-slate-700">Company Scope:</span> {isSuperAdmin
-                    ? 'Batches shown belong to the company selected above. Selecting a batch enrolls all of its students.'
+                    ? 'Batches shown belong to the Active Company (top of the page). Selecting a batch enrolls all of its students.'
                     : 'Only batches under the current authenticated company are shown here.'}
                 </p>
                 <p>
@@ -3588,21 +3629,45 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                   aria-expanded={showInviteWording}
                   className="text-xs font-semibold text-slate-600 hover:text-slate-800 flex items-center gap-1"
                 >
-                  <Mail size={13} /> Invitation wording {showInviteWording ? '▾' : '▸'}
+                  <Mail size={13} /> Fallback invitation wording (older setting) {showInviteWording ? '▾' : '▸'}
                 </button>
-                {!showInviteWording && (newExam.notificationConfig?.customSubject || newExam.notificationConfig?.customMessage) && (
-                  <p className="text-[11px] text-slate-400 mt-1">Custom invitation wording is set.</p>
-                )}
+                {(() => {
+                  // Which text the invitation actually uses (services/examEmail.ts resolveExamMailTemplate):
+                  // the Emails section's saved subject / message win, each on its own; this wording only
+                  // fills in what is missing there.
+                  const saved = newExam.mailTemplates?.INVITE;
+                  const savedSubject = !!saved?.subject?.trim();
+                  const savedMessage = !!saved?.message?.trim();
+                  const hasFallback = !!(newExam.notificationConfig?.customSubject?.trim() || newExam.notificationConfig?.customMessage?.trim());
+                  const status = savedSubject && savedMessage
+                    ? 'Not used for this exam: the Emails section has its own invitation subject and message, and those are what is sent.'
+                    : hasFallback
+                      ? `In use: the Emails section has no saved invitation ${savedSubject ? 'message' : savedMessage ? 'subject' : 'subject or message'}, so this wording fills it in.`
+                      : 'Not set. The invitation uses the Emails section (or the built-in text).';
+                  return (
+                    <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] text-slate-500">
+                      <span>{status}</span>
+                      <button
+                        type="button"
+                        onClick={() => document.getElementById('exam-emails-title')?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+                        className="font-semibold text-[var(--lsc-primary)] hover:underline"
+                      >
+                        Edit the invitation in Emails
+                      </button>
+                    </div>
+                  );
+                })()}
                 {showInviteWording && (
                   <div className="space-y-3 pt-3">
                     <p className="text-xs text-slate-500">
-                      Used for the invitation email (manual and automatic) when the Emails section has no custom invitation text of its own.
-                      Reminders use the Emails section’s reminder text.
+                      Kept for exams set up before the Emails section existed. It is only used for the invitation email (manual and
+                      automatic) where the Emails section has no saved invitation subject or message. Reminders always use the Emails
+                      section’s reminder text. To avoid two copies, edit the invitation in the Emails section instead.
                     </p>
                     {templates.length > 0 && (
                       <div>
-                        <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Use Template</label>
-                        <select
+                        <label htmlFor="exam-use-template" className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Use Template</label>
+                        <select id="exam-use-template"
                           className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm bg-white"
                           value={selectedTemplateId ?? ''}
                           onChange={e => {
@@ -3625,8 +3690,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                       </div>
                     )}
                     <div>
-                      <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Email Subject</label>
-                      <input
+                      <label htmlFor="exam-email-subject" className="block text-xs font-semibold text-slate-500 uppercase tracking-wider mb-1.5">Email Subject</label>
+                      <input id="exam-email-subject"
                         type="text"
                         className="w-full px-3 py-2 border border-slate-200 rounded-lg outline-none text-sm transition-shadow"
                         placeholder="e.g. Your Exam Invitation — {ExamTitle}"
@@ -3672,7 +3737,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
             <button 
                 onClick={() => {
                   if (!newExam.title || !newExam.questions?.length) {
-                    alert("Please add a title and at least one question to preview.");
+                    notify("Please add a title and at least one question to preview.");
                     return;
                   }
                   setShowPreview(true);
@@ -3782,8 +3847,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                      </div>
                      
                      <div>
-                       <label className="block text-sm text-slate-600 mb-1">Question Text</label>
-                       <textarea 
+                       <label htmlFor="exam-question-text" className="block text-sm text-slate-600 mb-1">Question Text</label>
+                       <textarea id="exam-question-text" 
                           className="w-full p-3 border rounded-lg outline-none"
                           rows={2}
                           placeholder={manualQ.type === QuestionType.FILL_BLANK ? "e.g. The capital of France is _______." : "e.g. What is the complexity of binary search?"}
@@ -3802,8 +3867,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
                      <div className="flex gap-4">
                        <div className="w-24">
-                         <label className="block text-sm text-slate-600 mb-1">Marks</label>
-                         <input
+                         <label htmlFor="exam-marks" className="block text-sm text-slate-600 mb-1">Marks</label>
+                         <input id="exam-marks"
                             type="number"
                             className="w-full px-3 py-2 border rounded-lg outline-none"
                             min="1"
@@ -3813,8 +3878,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                        </div>
                        {manualQ.type !== QuestionType.SHORT_TEXT && manualQ.type !== QuestionType.LONG_TEXT && (
                          <div className="w-32">
-                           <label className="block text-sm text-slate-600 mb-1">Negative marks</label>
-                           <input
+                           <label htmlFor="exam-negative-marks" className="block text-sm text-slate-600 mb-1">Negative marks</label>
+                           <input id="exam-negative-marks"
                               type="number"
                               className="w-full px-3 py-2 border rounded-lg outline-none"
                               min="0"
@@ -3828,8 +3893,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                        )}
                        {(manualQ.type === QuestionType.SHORT_TEXT || manualQ.type === QuestionType.LONG_TEXT) && (
                          <div className="w-32">
-                           <label className="block text-sm text-slate-600 mb-1">Word limit</label>
-                           <input
+                           <label htmlFor="exam-word-limit" className="block text-sm text-slate-600 mb-1">Word limit</label>
+                           <input id="exam-word-limit"
                               type="number"
                               className="w-full px-3 py-2 border rounded-lg outline-none"
                               min="1"
@@ -4091,6 +4156,33 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
              />
           </div>
         </div>
+
+        {/* Always-reachable Save / Cancel: the editor is long and its Save button sits at the end of
+            one column, so this bar stays at the bottom of the window while scrolling. Fixed (not
+            sticky: the layout's <main> is an overflow container, which breaks sticky) and clear of
+            the 18rem desktop sidebar; the spacer keeps the last fields from hiding under it. */}
+        <div aria-hidden="true" className="h-16" />
+        <div className="fixed bottom-0 left-0 right-0 lg:left-72 z-20 border-t border-slate-200 bg-white/95 backdrop-blur px-4 sm:px-6 lg:px-8 py-3">
+          <div className="mx-auto max-w-[1320px] flex flex-wrap items-center justify-end gap-2">
+            <span className="mr-auto text-xs text-slate-500">
+              {!newExam.title || !newExam.questions?.length
+                ? 'Add a title and at least one question to save.'
+                : newExam.id ? 'Editing an existing exam.' : 'New exam — not saved yet.'}
+            </span>
+            <button type="button" onClick={handleCancelEdit} disabled={savingExam} className="min-h-[40px] px-4 py-2 lsc-button-ghost text-sm disabled:opacity-50">
+              Cancel
+            </button>
+            <button
+              type="button"
+              onClick={handleSaveExam}
+              disabled={!newExam.title || !newExam.questions?.length || savingExam}
+              className="min-h-[40px] px-5 py-2 lsc-button-primary text-sm disabled:bg-slate-300 disabled:cursor-not-allowed inline-flex items-center gap-2"
+            >
+              {savingExam ? <Loader2 size={16} className="animate-spin" aria-hidden="true" /> : <Save size={16} aria-hidden="true" />}
+              {savingExam ? 'Saving…' : 'Save Exam'}
+            </button>
+          </div>
+        </div>
       </div>
 
       {bankPickerOpen && (() => {
@@ -4102,6 +4194,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
             onClick={closeBankPicker}
           >
             <div
+              ref={bankPickerDialogRef}
               role="dialog"
               aria-modal="true"
               aria-labelledby="bank-picker-title"
@@ -4259,10 +4352,10 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         );
         return (
           <div className="fixed inset-0 z-[100] flex items-center justify-center bg-slate-900/50 p-4">
-            <div className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white shadow-xl border border-slate-200 flex flex-col overflow-hidden">
+            <div ref={mailPreviewDialogRef} role="dialog" aria-modal="true" aria-labelledby="mail-preview-title" className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white shadow-xl border border-slate-200 flex flex-col overflow-hidden">
               <div className="p-4 border-b border-slate-100 flex items-start justify-between gap-3">
                 <div className="min-w-0">
-                  <h3 className="text-lg font-semibold text-slate-900">Email Preview</h3>
+                  <h3 id="mail-preview-title" className="text-lg font-semibold text-slate-900">Email Preview</h3>
                   <p className="text-sm text-slate-500 mt-0.5 truncate">Subject: <span className="text-slate-700 font-medium">{subject}</span></p>
                 </div>
                 <button
@@ -4320,11 +4413,15 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
     return (
       <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-900/50 p-4">
-        <div className="w-full max-w-5xl max-h-[92vh] rounded-2xl bg-white shadow-xl border border-slate-200 flex flex-col overflow-hidden">
+        <div ref={composerDialogRef} role="dialog" aria-modal="true" aria-labelledby="mail-composer-title" className="w-full max-w-5xl max-h-[92vh] rounded-2xl bg-white shadow-xl border border-slate-200 flex flex-col overflow-hidden">
           <div className="p-4 border-b border-slate-100 flex items-start justify-between gap-3">
             <div className="min-w-0">
-              <h3 className="text-lg font-semibold text-slate-900">Compose Email</h3>
+              <h3 id="mail-composer-title" className="text-lg font-semibold text-slate-900">Compose Email</h3>
               <p className="text-sm text-slate-500 mt-0.5 truncate">{exam.title}</p>
+              <p className="text-[11px] text-slate-400 mt-1">
+                Starts from this exam’s {reminder ? 'reminder' : 'invitation'} in the exam editor’s Emails section. Edits here are used for this
+                send only, unless you click “Save as default”, which updates the Emails section.
+              </p>
             </div>
             <button
               onClick={closeComposer}
@@ -4342,8 +4439,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
             {/* Editor */}
             <div className="min-h-0 overflow-y-auto p-4 space-y-4 border-b lg:border-b-0 lg:border-r border-slate-100">
               <div>
-                <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Email type</label>
-                <div className="flex gap-2">
+                <p id="exam-grp-email-type" className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Email type</p>
+                <div role="group" aria-labelledby="exam-grp-email-type" className="flex gap-2">
                   {(['INVITE', 'REMINDER'] as ExamMailKind[]).map(k => (
                     <button
                       key={k}
@@ -4361,8 +4458,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 </p>
               </div>
 
-              <div>
-                <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Send to</label>
+              <div role="group" aria-labelledby="exam-grp-send-to">
+                <p id="exam-grp-send-to" className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Send to</p>
                 {loading ? (
                   <div className="flex items-center gap-2 text-sm text-slate-500 py-2">
                     <Loader2 size={14} className="animate-spin" /> Loading recipients…
@@ -4391,8 +4488,8 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Subject</label>
-                <input
+                <label htmlFor="exam-subject" className="block text-xs font-semibold text-slate-500 uppercase tracking-wide mb-1.5">Subject</label>
+                <input id="exam-subject"
                   type="text"
                   value={subject}
                   onChange={e => setMailComposer(prev => (prev ? { ...prev, subject: e.target.value, dirty: true, notice: null } : prev))}
@@ -4499,9 +4596,14 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
     );
   };
 
+  // Exam card actions: 40px-tall targets with visible focus.
+  const cardActionCls = 'inline-flex min-h-[40px] items-center justify-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3 py-2 text-sm font-medium text-slate-700 hover:border-[var(--lsc-primary)] hover:text-[var(--lsc-primary)] disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lsc-ring-strong,#93c5fd)]';
+
   // Render List View (Default)
   return (
     <div className="space-y-6">
+      {noticeView}
+      {confirmView}
       {renderMailComposer()}
       {reportExam && (
         <EmailReportDialog examId={reportExam.id} examTitle={reportExam.title} onClose={() => setReportExam(null)} />
@@ -4541,7 +4643,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       )}
       {sendNotice && (
         <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-900/40 p-4" role="alertdialog" aria-modal="true" aria-describedby="send-notice-text">
-          <div className="w-full max-w-sm rounded-2xl bg-white shadow-xl border border-slate-200 p-5 space-y-4">
+          <div ref={sendNoticeDialogRef} aria-label="Notice" className="w-full max-w-sm rounded-2xl bg-white shadow-xl border border-slate-200 p-5 space-y-4">
             <p id="send-notice-text" className="text-sm text-slate-700 flex items-start gap-2">
               <AlertCircle size={18} className="text-amber-500 shrink-0 mt-0.5" /> {sendNotice}
             </p>
@@ -4553,9 +4655,9 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       )}
       {inviteScopeTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white shadow-xl border border-slate-200">
+          <div ref={inviteScopeDialogRef} role="dialog" aria-modal="true" aria-labelledby="invite-scope-title" className="w-full max-w-md max-h-[92vh] overflow-y-auto rounded-2xl bg-white shadow-xl border border-slate-200">
             <div className="p-5 border-b border-slate-100">
-              <h3 className="text-lg font-semibold text-slate-900">Send Invitations</h3>
+              <h3 id="invite-scope-title" className="text-lg font-semibold text-slate-900">Send Invitations</h3>
               {inviteScopeTarget.confirmText ? (
                 <p className="text-sm text-slate-600 mt-1">{inviteScopeTarget.confirmText}</p>
               ) : (
@@ -4631,27 +4733,55 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
       {deleteTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/40 p-4">
-          <div className="w-full max-w-md rounded-2xl bg-white shadow-xl border border-slate-200">
+          <div ref={deleteDialogRef} role={deleteConfirmStep ? 'alertdialog' : 'dialog'} aria-modal="true" aria-labelledby="remove-exam-title" aria-describedby="remove-exam-text" className="w-full max-w-md rounded-2xl bg-white shadow-xl border border-slate-200">
             <div className="p-5 border-b border-slate-100">
-              <h3 className="text-lg font-semibold text-slate-900">Remove Exam</h3>
-              <p className="text-sm text-slate-600 mt-1">
-                Choose how to remove <span className="font-medium text-slate-900">{deleteTarget.title}</span>.
+              <h3 id="remove-exam-title" className="text-lg font-semibold text-slate-900">
+                {deleteConfirmStep ? 'Delete permanently?' : 'Remove Exam'}
+              </h3>
+              <p id="remove-exam-text" className="text-sm text-slate-600 mt-1">
+                {deleteConfirmStep ? (
+                  <>
+                    <span className="font-medium text-slate-900">{deleteTarget.title}</span> and every candidate attempt, answer,
+                    violation log and result recorded for it will be erased. This cannot be undone — choose Archive instead to keep them.
+                  </>
+                ) : (
+                  <>Choose how to remove <span className="font-medium text-slate-900">{deleteTarget.title}</span>.</>
+                )}
               </p>
             </div>
+            {deleteConfirmStep ? (
+              <div className="p-5 space-y-3">
+                <button
+                  onClick={handlePermanentDeleteExam}
+                  disabled={deleteBusy}
+                  className="w-full min-h-[40px] px-4 py-2.5 rounded-lg bg-rose-600 text-white font-semibold hover:bg-rose-700 disabled:opacity-60"
+                >
+                  {deleteBusy ? 'Deleting…' : 'Yes, delete permanently'}
+                </button>
+                <button
+                  onClick={() => setDeleteConfirmStep(false)}
+                  disabled={deleteBusy}
+                  autoFocus
+                  className="w-full min-h-[40px] px-4 py-2.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                >
+                  Back
+                </button>
+              </div>
+            ) : (
             <div className="p-5 space-y-3">
               <button
                 onClick={handleArchiveExam}
                 disabled={deleteBusy}
-                className="w-full px-4 py-2.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+                className="w-full min-h-[40px] px-4 py-2.5 rounded-lg border border-slate-200 text-slate-700 hover:bg-slate-50 disabled:opacity-60"
               >
-                Archive (Hide from list)
+                {deleteBusy ? 'Archiving…' : 'Archive (hide from list)'}
               </button>
               <button
-                onClick={handlePermanentDeleteExam}
+                onClick={() => setDeleteConfirmStep(true)}
                 disabled={deleteBusy}
-                className="w-full px-4 py-2.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 disabled:opacity-60"
+                className="w-full min-h-[40px] px-4 py-2.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50 disabled:opacity-60"
               >
-                Delete Permanently
+                Delete permanently…
               </button>
               <p className="text-xs text-slate-500 text-center px-2">
                 Archiving keeps every attempt and result. Deleting permanently also erases all candidate attempts, answers and results for this exam.
@@ -4659,11 +4789,12 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
               <button
                 onClick={() => !deleteBusy && setDeleteTarget(null)}
                 disabled={deleteBusy}
-                className="w-full px-4 py-2.5 rounded-lg text-slate-500 hover:bg-slate-50 disabled:opacity-60"
+                className="w-full min-h-[40px] px-4 py-2.5 rounded-lg text-slate-500 hover:bg-slate-50 disabled:opacity-60"
               >
                 Cancel
               </button>
             </div>
+            )}
           </div>
         </div>
       )}
@@ -4675,17 +4806,17 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         </div>
         <div className="flex flex-wrap gap-2 items-center">
           {isSuperAdmin && (
-            <select
-              value={selectedCompanyId}
-              onChange={e => setSelectedCompanyId(e.target.value === '' ? '' : Number(e.target.value))}
-              className="px-3 py-2 border border-slate-200 rounded-lg bg-white text-sm outline-none min-w-[200px]"
-              title="Select a company to manage its exams"
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600"
+              title="Change the company with the Active Company switcher at the top of the page"
             >
-              <option value="">Select a company…</option>
-              {companies.map(company => (
-                <option key={company.id} value={company.id}>{company.name}</option>
-              ))}
-            </select>
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Company</span>
+              <span className="font-medium text-slate-800">
+                {effectiveCompanyId
+                  ? (companies.find(c => c.id === effectiveCompanyId)?.name || `Company ${effectiveCompanyId}`)
+                  : 'None selected — use Active Company above'}
+              </span>
+            </span>
           )}
           <input
             ref={examImportRef}
@@ -4736,7 +4867,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
 
       {isSuperAdmin && !effectiveCompanyId ? (
         <div className="bg-white rounded-xl border border-dashed border-slate-300 p-10 text-center text-slate-500">
-          Select a company above to view and manage its exams.
+          Select a company in the Active Company switcher above to view and manage its exams.
         </div>
       ) : isSuperAdmin && superExamsLoading ? (
         <div className="bg-white rounded-xl border border-slate-200 p-10 text-center text-slate-500">
@@ -4752,10 +4883,12 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       ) : (
       <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
         {examPaging.pageItems.map(exam => (
+          // The whole card still opens the editor on click; keyboard users get the title button and the
+          // Edit action (a clickable div is not reachable by keyboard).
           <div
             key={exam.id}
             onClick={() => handleEditExam(exam)}
-            className="bg-white rounded-xl shadow-sm border border-slate-200 overflow-hidden hover:shadow-md transition-shadow cursor-pointer group"
+            className="bg-white rounded-xl shadow-sm border border-slate-200 hover:shadow-md transition-shadow cursor-pointer group flex flex-col"
           >
             <div className="p-5 border-b border-slate-100 relative">
               <div className="flex justify-between items-start mb-2">
@@ -4786,19 +4919,16 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     );
                   })()}
                 </div>
-                <button
-                  onClick={e => {
-                    e.stopPropagation();
-                    handleDeleteExam(exam);
-                  }}
-                  className="p-1 rounded-full text-rose-400 hover:text-rose-600 hover:bg-rose-50 transition-colors"
-                  title="Delete exam"
-                  aria-label={`Delete exam ${exam.title}`}
-                >
-                  <Trash2 size={16} />
-                </button>
               </div>
-              <h3 className="font-bold text-slate-800 text-lg truncate" title={exam.title}>{exam.title}</h3>
+              <h3 className="font-bold text-slate-800 text-lg truncate" title={exam.title}>
+                <button
+                  type="button"
+                  onClick={e => { e.stopPropagation(); handleEditExam(exam); }}
+                  className="max-w-full truncate text-left rounded hover:text-[var(--lsc-primary)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--lsc-ring-strong,#93c5fd)]"
+                >
+                  {exam.title}
+                </button>
+              </h3>
               <div className="flex items-center gap-4 mt-3 text-sm text-slate-500">
                 <div className="flex items-center gap-1"><Clock size={14}/> {exam.durationMinutes}m</div>
                 {/* Individually assigned students (no batch) were shown as "All", though only they get mailed. */}
@@ -4839,41 +4969,39 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                 );
               })()}
             </div>
-            <div className="bg-slate-50 px-3 py-2">
-              <div className="flex flex-wrap items-center justify-center gap-2 sm:gap-3">
+            {/* Primary actions + a "More" menu. 40px targets; one name per action across the app:
+                "Invite" sends the invitation (with link), "Remind" the reminder (no link). */}
+            <div className="mt-auto bg-slate-50 px-3 py-2.5 rounded-b-xl border-t border-slate-100">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
+                  type="button"
                   onClick={e => {
                     e.stopPropagation();
                     handleEditExam(exam);
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white shadow-xs"
+                  aria-label={`Edit ${exam.title}`}
+                  className={cardActionCls}
                 >
-                  <Pencil size={12} /> Edit
+                  <Pencil size={15} aria-hidden="true" /> Edit
                 </button>
                 <button
-                  onClick={e => {
-                    e.stopPropagation();
-                    handleDuplicateExam(exam);
-                  }}
-                  disabled={!!duplicatingId}
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white disabled:opacity-50 shadow-xs"
-                >
-                  {duplicatingId === exam.id ? <Loader2 size={12} className="animate-spin" /> : <Copy size={12} />} Duplicate
-                </button>
-                <button
+                  type="button"
                   onClick={e => {
                     e.stopPropagation();
                     handleSendEmail(exam);
                   }}
                   disabled={!!emailSendingId}
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white disabled:opacity-50 shadow-xs"
+                  title="Send the invitation email (with each student's exam link)"
+                  aria-label={activeSends[exam.id]?.kind === 'INVITE' ? undefined : `Invite students to ${exam.title}`}
+                  className={cardActionCls}
                 >
-                  {(emailSendingId === exam.id && sendingMode === 'notify') || activeSends[exam.id]?.kind === 'INVITE' ? <Loader2 size={12} className="animate-spin"/> : <Mail size={12} />}
+                  {(emailSendingId === exam.id && sendingMode === 'notify') || activeSends[exam.id]?.kind === 'INVITE' ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Mail size={15} aria-hidden="true" />}
                   {activeSends[exam.id]?.kind === 'INVITE'
                     ? `${activeSends[exam.id].automatic ? 'Auto: sending' : 'Sending'} ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
-                    : 'Notify'}
+                    : 'Invite'}
                 </button>
                 <button
+                  type="button"
                   onClick={e => {
                     e.stopPropagation();
                     // A reminder already going out for this exam: show its progress.
@@ -4886,33 +5014,47 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                     openMailComposer(exam, 'REMINDER');
                   }}
                   disabled={!!emailSendingId}
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-amber-600 hover:bg-white disabled:opacity-50 shadow-xs"
+                  title="Send a reminder (no link) to students who have not attempted"
+                  aria-label={activeSends[exam.id]?.kind === 'REMINDER' ? undefined : `Send a reminder for ${exam.title}`}
+                  className={cardActionCls}
                 >
-                  {activeSends[exam.id]?.kind === 'REMINDER' ? <Loader2 size={12} className="animate-spin"/> : <Bell size={12} />}
+                  {activeSends[exam.id]?.kind === 'REMINDER' ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Bell size={15} aria-hidden="true" />}
                   {activeSends[exam.id]?.kind === 'REMINDER'
                     ? `${activeSends[exam.id].automatic ? 'Auto: sending' : 'Sending'} ${activeSends[exam.id].reached}/${activeSends[exam.id].total}`
-                    : 'Reminder'}
+                    : 'Remind'}
                 </button>
-                <button
-                  onClick={e => {
-                    e.stopPropagation();
-                    handleExportLinks(exam);
-                  }}
-                  disabled={!!exportingLinksId}
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white disabled:opacity-50 shadow-xs"
-                >
-                  {exportingLinksId === exam.id ? <Loader2 size={12} className="animate-spin" /> : <Share2 size={12} />} Links
-                </button>
-                <button
-                  onClick={e => {
-                    e.stopPropagation();
-                    setReportExam({ id: exam.id, title: exam.title });
-                  }}
-                  title="Who was emailed, opened the email (approximate), opened their exam link, started and finished"
-                  className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-white/80 text-[11px] sm:text-xs font-medium text-slate-600 hover:text-blue-600 hover:bg-white shadow-xs"
-                >
-                  <BarChart3 size={12} /> Delivery report
-                </button>
+                <div className="ml-auto">
+                  <MoreMenu
+                    label="More"
+                    buttonClassName={cardActionCls}
+                    items={[
+                      {
+                        label: duplicatingId === exam.id ? 'Duplicating…' : 'Duplicate',
+                        icon: duplicatingId === exam.id ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />,
+                        disabled: !!duplicatingId,
+                        onSelect: () => handleDuplicateExam(exam),
+                      },
+                      {
+                        label: exportingLinksId === exam.id ? 'Exporting links…' : 'Export exam links (CSV)',
+                        icon: exportingLinksId === exam.id ? <Loader2 size={15} className="animate-spin" aria-hidden="true" /> : <Share2 size={15} aria-hidden="true" />,
+                        disabled: !!exportingLinksId,
+                        onSelect: () => handleExportLinks(exam),
+                      },
+                      {
+                        label: 'Delivery report',
+                        icon: <BarChart3 size={15} aria-hidden="true" />,
+                        title: 'Who was emailed, opened the email (approximate), opened their exam link, started and finished',
+                        onSelect: () => setReportExam({ id: exam.id, title: exam.title }),
+                      },
+                      {
+                        label: 'Delete exam…',
+                        icon: <Trash2 size={15} aria-hidden="true" />,
+                        danger: true,
+                        onSelect: () => handleDeleteExam(exam),
+                      },
+                    ]}
+                  />
+                </div>
               </div>
             </div>
           </div>

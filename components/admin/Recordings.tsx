@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Download, Film, Camera, Monitor, Layers, Search, ShieldAlert, ShieldCheck, RefreshCw, ScanSearch, Loader2, Clapperboard, Images, AlertTriangle, X } from 'lucide-react';
-import { apiGet, apiPost } from '../../services/api';
+import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
+import { LoadErrorBanner, LoadErrorState, LoadingState, NoticeBar, isShowableLoadError, loadErrorText, type Notice } from './Feedback';
 import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, isSustained, formatEpisodeDuration } from '../../services/violationEpisodes';
 import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
@@ -18,21 +19,6 @@ interface RecordingViolation extends ViolationLog {
   sessionId?: number | null;
   hasSnapshot?: boolean;
 }
-
-const VIOLATION_LABELS: Record<ViolationLog['type'], string> = {
-  TAB_SWITCH: 'Tab switch',
-  NO_FACE: 'No face',
-  MULTIPLE_FACES: 'Multiple faces',
-  GAZE_AWAY: 'Looking away',
-  AUDIO_DETECTED: 'Audio / speech',
-  FULLSCREEN_EXIT: 'Fullscreen exit',
-  COPY_PASTE: 'Copy / paste',
-  PHONE_DETECTED: 'Phone detected',
-  ANOMALY_OBJECT: 'Unauthorized item',
-  LOCATION_CHANGE: 'Location change',
-  IDENTITY_CHANGE: 'Identity change',
-  SUSPICIOUS_BEHAVIOR: 'Suspicious behavior',
-};
 
 const violationSeverity = (v: RecordingViolation): 'high' | 'medium' | 'low' => {
   const meta = (v.metadata?.severity as string | undefined)?.toLowerCase();
@@ -108,6 +94,10 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
   const [sessionViolations, setSessionViolations] = useState<RecordingViolation[]>([]);
   const [violationsLoading, setViolationsLoading] = useState(false);
   const [recheckStarting, setRecheckStarting] = useState<Record<number, boolean>>({});
+  // Distinct loading / error states so a failed load never reads as "No recordings found".
+  const [listLoaded, setListLoaded] = useState(false);
+  const [listError, setListError] = useState('');
+  const [notice, setNotice] = useState<Notice | null>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const canRecheck = ['ADMIN', 'SUPER_ADMIN'].includes(getStoredAdminRole());
   // Guards for the 15s list refresh: never stack overlapping list requests, and drop responses that
@@ -128,8 +118,11 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
       if (!mountedRef.current) return;
       if (sumRes?.summary) setSummary(sumRes.summary);
       if (listRes?.recordings) setSessions(listRes.recordings);
+      setListError('');
+      setListLoaded(true);
     } catch (e) {
       console.error('Failed to load recordings:', e);
+      if (mountedRef.current && isShowableLoadError(e)) setListError(loadErrorText(e));
     } finally {
       loadInFlightRef.current = false;
     }
@@ -162,7 +155,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
       await apiPost('recordings.php', { action: 'RECHECK', recordingId });
       await load();
     } catch (e: any) {
-      alert(e?.message || 'Could not start recheck.');
+      setNotice({ tone: 'error', text: `Could not start the recheck. ${getApiErrorMessage(e, '')}`.trim() });
     } finally {
       setRecheckStarting(prev => ({ ...prev, [recordingId]: false }));
     }
@@ -361,6 +354,15 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeStream]);
 
+  // Escape closes the evidence panel too — but not while a clip or snapshot opened from it is on
+  // top (those close themselves on Escape; the panel stays open behind them).
+  useEffect(() => {
+    if (!evidenceSession || clipView || snapshotView) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setEvidenceSession(null); };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [evidenceSession, clipView, snapshotView]);
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between gap-4 flex-wrap">
@@ -459,6 +461,11 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
         <Stat title="Combined Recordings" value={summary.combinedCount} icon={<Layers size={16} className="text-[var(--lsc-primary)]" />} />
         <Stat title="Total Streams" value={summary.totalCount} icon={<Film size={16} className="text-slate-700" />} />
       </div>
+
+      {notice && <NoticeBar notice={notice} onClose={() => setNotice(null)} />}
+      {listError && sessions.length > 0 && (
+        <LoadErrorBanner text={`Couldn't refresh recordings — showing the last loaded list. ${listError}`} onRetry={() => { void load(); }} />
+      )}
 
       <div className="lsc-panel overflow-hidden">
         <div className="p-4 lsc-panel-header">
@@ -567,22 +574,29 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                             </span>
                           );
                         }
+                        // Why Recheck can't run, shown as text under the button too (a tooltip on a
+                        // disabled button is easy to miss and doesn't appear in every browser).
+                        const recheckBlockedReason = !canRecheck
+                          ? 'Only admins can start a recheck'
+                          : !session.sessionId
+                            ? 'No linked exam session'
+                            : !(cam?.hasFile || cmb?.hasFile)
+                              ? 'No camera video in this recording'
+                              : '';
                         return (
                           <div className="flex flex-col gap-1 items-start">
                             <button
                               onClick={() => handleRecheck(session.id)}
-                              disabled={!canRecheck || !(cam?.hasFile || cmb?.hasFile) || !session.sessionId}
-                              title={!canRecheck
-                                ? 'Only admins can start a recheck'
-                                : !session.sessionId
-                                  ? 'No linked exam session'
-                                  : !(cam?.hasFile || cmb?.hasFile)
-                                    ? 'No camera video in this recording'
-                                  : 'Re-analyze this recording against the live AI detector and log any violations it finds'}
+                              disabled={!!recheckBlockedReason}
+                              aria-describedby={recheckBlockedReason ? `recheck-reason-${session.id}` : undefined}
+                              title={recheckBlockedReason || 'Re-analyze this recording against the live AI detector and log any violations it finds'}
                               className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent inline-flex items-center gap-1.5"
                             >
                               <ScanSearch size={13} /> Recheck
                             </button>
+                            {recheckBlockedReason && (
+                              <span id={`recheck-reason-${session.id}`} className="text-[11px] text-slate-500 max-w-[180px]">{recheckBlockedReason}</span>
+                            )}
                             {session.recheckStatus === 'DONE' && (
                               <span className="text-[11px] text-emerald-600">
                                 {(session.recheckFoundCount ?? 0) > 0
@@ -605,7 +619,11 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
               {filtered.length === 0 && (
                 <tr>
                   <td className="px-4 py-8 text-center text-slate-400" colSpan={7}>
-                    No recordings found.
+                    {listError && sessions.length === 0 ? (
+                      <LoadErrorState what="recordings" detail={listError} onRetry={() => { void load(); }} className="py-2" />
+                    ) : !listLoaded ? (
+                      <LoadingState label="Loading recordings…" className="py-2" />
+                    ) : sessions.length > 0 ? 'No recordings match the current filters.' : 'No recordings yet.'}
                   </td>
                 </tr>
               )}
@@ -763,7 +781,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                               <span className={`text-[10px] px-1.5 py-0.5 rounded-full border ${severityChip[sev]}`}>
                                 {sev.toUpperCase()}
                               </span>
-                              <span className="text-xs font-medium text-slate-800 truncate" title={(VIOLATION_LABELS as Record<string, string>)[ep.type] || ep.type}>
+                              <span className="text-xs font-medium text-slate-800 truncate" title={label}>
                                 {label}
                               </span>
                               {sustained && (

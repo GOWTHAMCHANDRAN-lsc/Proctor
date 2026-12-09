@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Radio, Users, ShieldAlert, Eye, EyeOff, Smartphone, UserX, UsersRound, Mic, Search, X, Wifi, WifiOff } from 'lucide-react';
 import { apiGet, apiPost } from '../../services/api';
+import { LoadErrorBanner, LoadErrorState, LoadingState, isShowableLoadError, loadErrorText } from './Feedback';
 import { Pagination, PaginationState } from './Pagination';
 import { Exam, Student } from '../../types';
 
@@ -132,6 +133,8 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [focused, setFocused] = useState<LiveItem | null>(null);
   const [loaded, setLoaded] = useState(false);
+  // Last poll failed (cleared by the next successful one) — so a failed load never reads as "nobody is live".
+  const [loadError, setLoadError] = useState('');
   const [focusTick, setFocusTick] = useState(0); // drives the focused modal's fast frame refresh
   const timerRef = useRef<number | null>(null);
   // One wall request at a time. On a busy exam day a roster call can take longer than POLL_MS; without
@@ -179,8 +182,10 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
         setLiveExamIds(Array.isArray(res?.exams) ? res.exams : Array.from(new Set(live.map(i => i.examId))));
         setFocusedServer(res?.focused ?? null);
       }
+      if (mountedRef.current) setLoadError('');
     } catch (e) {
       console.error('Failed to load live wall:', e);
+      if (mountedRef.current && isShowableLoadError(e)) setLoadError(loadErrorText(e));
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setLoaded(true);
@@ -338,13 +343,25 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
         </div>
       </div>
 
+      {loadError && visible.length > 0 && (
+        <LoadErrorBanner
+          text={`Live updates couldn't be refreshed — showing the last known view. Retrying automatically. (${loadError})`}
+          onRetry={() => { void load(); }}
+        />
+      )}
       {visible.length === 0 ? (
-        <div className="lsc-panel p-12 text-center text-slate-400">
-          {!loaded
-            ? 'Loading live wall…'
-            : counts.total > 0
-              ? 'No candidates match the current filters.'
-              : 'No active candidates are being proctored right now.'}
+        <div className="lsc-panel text-center text-slate-400">
+          {loadError ? (
+            <LoadErrorState what="the live wall" detail={`${loadError} It will retry automatically.`} onRetry={() => { void load(); }} />
+          ) : !loaded ? (
+            <LoadingState label="Loading live wall…" className="py-12" />
+          ) : (
+            <div className="p-12">
+              {counts.total > 0
+                ? 'No candidates match the current filters.'
+                : 'No active candidates are being proctored right now.'}
+            </div>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
@@ -366,7 +383,7 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
                   />
                   <div className="absolute top-2 left-2 flex items-center gap-1.5">
                     <span className={`flex items-center gap-1 text-[10px] font-bold px-2 py-0.5 rounded-full ${item.online ? 'bg-teal-500/90 text-white' : 'bg-slate-500/80 text-white'}`}>
-                      {item.online ? <><span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" /> LIVE</> : <><WifiOff size={10} /> {item.ageSec}s</>}
+                      {item.online ? <><span className="w-1.5 h-1.5 rounded-full bg-white animate-pulse" /> LIVE</> : <><WifiOff size={10} aria-hidden="true" /> {item.ageSec}s ago</>}
                     </span>
                   </div>
                   {typeof item.riskScore === 'number' && (

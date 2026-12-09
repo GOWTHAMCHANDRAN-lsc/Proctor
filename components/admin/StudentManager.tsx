@@ -3,6 +3,8 @@ import { Upload, FileSpreadsheet, CheckCircle, AlertCircle, Search, UserPlus, X,
 import { Batch, Student, UserRole, CompanyDirectoryRecord } from '../../types';
 import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
+import { useNotices } from './Feedback';
+import { useDialogA11y } from './Modal';
 
 interface CsvError {
   row: number;
@@ -13,6 +15,8 @@ interface StudentManagerProps {
   students: Student[];
   onUpdateStudents: React.Dispatch<React.SetStateAction<Student[]>>;
   role?: UserRole;
+  /** Super admin: the company picked in the global "Active Company" switcher (Layout). */
+  activeCompanyId?: number | null;
 }
 
 interface AdminCompanyContext {
@@ -128,14 +132,22 @@ const mergeStudents = (current: Student[], incoming: Student[]) => {
   return Array.from(map.values());
 };
 
-export const StudentManager: React.FC<StudentManagerProps> = ({ students: propStudents, onUpdateStudents: propOnUpdateStudents, role }) => {
+export const StudentManager: React.FC<StudentManagerProps> = ({ students: propStudents, onUpdateStudents: propOnUpdateStudents, role, activeCompanyId = null }) => {
   const companyContext = useMemo(() => getAdminCompanyContext(), []);
+  // In-app notices in place of window.alert().
+  const [notify, noticeView] = useNotices();
   const isSuperAdmin = role === UserRole.SUPER_ADMIN;
 
-  // Super admin operates across every tenant: it maintains its own per-company student
-  // list and company selector. A regular admin stays bound to its own company via props.
+  // Super admin operates across every tenant: it maintains its own per-company student list,
+  // scoped to the company chosen in the global "Active Company" switcher (there is no second picker
+  // on this screen). A regular admin stays bound to its own company via props.
   const [companies, setCompanies] = useState<CompanyDirectoryRecord[]>([]);
-  const [selectedCompanyId, setSelectedCompanyId] = useState<number | ''>('');
+  const [selectedCompanyId, setSelectedCompanyId] = useState<number | ''>(() => (isSuperAdmin && activeCompanyId ? activeCompanyId : ''));
+  // Follow the global switcher (App also remounts this screen on a company switch).
+  useEffect(() => {
+    if (!isSuperAdmin) return;
+    setSelectedCompanyId(activeCompanyId ? activeCompanyId : '');
+  }, [isSuperAdmin, activeCompanyId]);
   const [superStudents, setSuperStudents] = useState<Student[]>([]);
   const [superStudentsLoading, setSuperStudentsLoading] = useState(false);
   const [superStudentsError, setSuperStudentsError] = useState('');
@@ -145,7 +157,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
   const onUpdateStudents = isSuperAdmin ? setSuperStudents : propOnUpdateStudents;
   const effectiveCompanyId = isSuperAdmin ? (selectedCompanyId === '' ? null : selectedCompanyId) : companyContext.companyId;
   const effectiveCompanyLabel = isSuperAdmin
-    ? (companies.find(c => c.id === selectedCompanyId)?.name || 'Select a company')
+    ? (companies.find(c => c.id === selectedCompanyId)?.name || (selectedCompanyId ? `Company ${selectedCompanyId}` : 'Select a company'))
     : companyContext.companyLabel;
   // Extra query string that pins super-admin requests to the chosen company.
   const companyQuery = isSuperAdmin && effectiveCompanyId ? `?companyId=${effectiveCompanyId}` : '';
@@ -182,7 +194,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
   const [uploadMsg, setUploadMsg] = useState('');
   const [csvErrors, setCsvErrors] = useState<CsvError[]>([]);
 
-  // Super admin: load the company list for the selector.
+  // Super admin: load the company list (only used to show the active company's name).
   useEffect(() => {
     if (!isSuperAdmin) return;
     let cancelled = false;
@@ -192,9 +204,9 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
         if (cancelled) return;
         const list = data?.companies || [];
         setCompanies(list);
-        setSelectedCompanyId(current => (current === '' ? (list[0]?.id ?? '') : current));
       } catch (e: any) {
-        if (!cancelled) setBatchError(e?.message || 'Failed to load companies.');
+        // Only the company name in the header depends on this; it falls back to "Company <id>".
+        if (!cancelled) console.error('Failed to load companies:', e);
       }
     })();
     return () => { cancelled = true; };
@@ -279,6 +291,14 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
     return () => document.removeEventListener('keydown', onKey);
   }, [deleteStudentTarget, confirmDeleteBatch, deleteStudentBusy, deleteBatchBusy, mobileEditTarget, mobileSaveBusy]);
 
+  // Focus handling for the three dialogs (Escape is handled by the effect above).
+  const mobileDialogRef = useRef<HTMLFormElement | null>(null);
+  const deleteStudentDialogRef = useRef<HTMLDivElement | null>(null);
+  const deleteBatchDialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(mobileDialogRef, !!mobileEditTarget);
+  useDialogA11y(deleteStudentDialogRef, !!deleteStudentTarget);
+  useDialogA11y(deleteBatchDialogRef, confirmDeleteBatch);
+
   const selectedBatch = useMemo(
     () => batches.find(batch => batch.id === selectedBatchId) || null,
     [batches, selectedBatchId]
@@ -295,13 +315,19 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
   }, [search, students]);
 
   const studentPaging = usePagination(filteredStudents, `${search}|${selectedCompanyId}`);
+  // Every list here is scoped to one company, so its column only earns its width when rows really
+  // carry different company names.
+  const showCompanyColumn = useMemo(
+    () => new Set(students.map(s => (s.company || '').trim()).filter(Boolean)).size > 1,
+    [students],
+  );
 
   const batchCount = batches.length;
 
   const createBatch = async () => {
     if (createBatchBusy) return;
     if (!newBatch.name.trim()) {
-      alert('Batch name is required.');
+      notify('Batch name is required.');
       return;
     }
 
@@ -331,7 +357,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       setBatchError('');
     } catch (e: any) {
       console.error(e);
-      alert(e?.message || 'Failed to create batch.');
+      notify(getApiErrorMessage(e, 'Failed to create batch.'));
     } finally {
       setCreateBatchBusy(false);
     }
@@ -340,7 +366,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
   const handleAddStudent = async () => {
     if (addStudentBusy) return;
     if (!selectedBatch) {
-      alert('Create or select a batch first.');
+      notify('Create or select a batch first.');
       return;
     }
     const fullName = newStudent.fullName.trim();
@@ -348,16 +374,16 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
     const registrationId = newStudent.registrationId.trim();
     // Email is optional: a student with only a mobile number is reached on WhatsApp.
     if (!fullName || !registrationId) {
-      alert('Full name and registration ID are required.');
+      notify('Full name and registration ID are required.');
       return;
     }
     if (email && !isValidEmail(email)) {
-      alert(`"${email}" is not a valid email address.`);
+      notify(`"${email}" is not a valid email address.`);
       return;
     }
     const mobile = newStudent.mobile.trim();
     if (mobile && !isPlausibleMobile(mobile)) {
-      alert(`"${mobile}" is not a valid mobile number. Use 10 digits, or + and the country code — or leave it blank.`);
+      notify(`"${mobile}" is not a valid mobile number. Use 10 digits, or + and the country code — or leave it blank.`);
       return;
     }
 
@@ -368,7 +394,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
     // A blank email matches nobody (several students may have none).
     const existingMatch = students.find(s => (s.registrationId || '').toLowerCase() === regKey || (emailKey !== '' && (s.email || '').toLowerCase() === emailKey));
     if (existingMatch && existingMatch.batches.some(b => b.id === selectedBatch.id)) {
-      alert('This student is already in this batch.');
+      notify('This student is already in this batch.');
       return;
     }
 
@@ -387,7 +413,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       });
 
       if (result.errors?.length) {
-        alert(result.errors.join('\n'));
+        notify(result.errors.join('\n'));
         return;
       }
 
@@ -401,12 +427,12 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
             : batch
         )));
       } else {
-        alert('No student was created. Please try again.');
+        notify('No student was created. Please try again.');
       }
     } catch (e: any) {
       console.error(e);
       // Surface the server's reason (e.g. "Select a company before managing students.").
-      alert(e?.message || 'Failed to save student to database.');
+      notify(getApiErrorMessage(e, 'Failed to save student to database.'));
     } finally {
       setAddStudentBusy(false);
     }
@@ -486,7 +512,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       setDeleteStudentTarget(null);
     } catch (e: any) {
       console.error(e);
-      alert(e?.message || 'Failed to delete student.');
+      notify(getApiErrorMessage(e, 'Failed to delete student.'));
     } finally {
       setDeleteStudentBusy(false);
     }
@@ -513,7 +539,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       )));
     } catch (e: any) {
       console.error(e);
-      alert(e?.message || 'Failed to remove student from batch.');
+      notify(getApiErrorMessage(e, 'Failed to remove student from batch.'));
     } finally {
       setRemoveFromBatchBusyId(null);
     }
@@ -541,7 +567,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       setConfirmDeleteBatch(false);
     } catch (e: any) {
       console.error(e);
-      alert(e?.message || 'Failed to delete batch.');
+      notify(getApiErrorMessage(e, 'Failed to delete batch.'));
     } finally {
       setDeleteBatchBusy(false);
     }
@@ -784,6 +810,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
 
   return (
     <div className="space-y-6">
+      {noticeView}
       <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
         <div>
           <h2 className="lsc-title">Student Registry</h2>
@@ -791,18 +818,15 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
         </div>
         <div className="flex flex-wrap gap-2">
           {isSuperAdmin && (
-            <select
-              value={selectedCompanyId}
-              onChange={e => setSelectedCompanyId(e.target.value === '' ? '' : Number(e.target.value))}
-              className="px-3 py-2 border border-slate-200 rounded-lg bg-white text-sm outline-none min-w-[200px]"
-              title="Select a company to manage its students"
-              aria-label="Company"
+            <span
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-sm text-slate-600"
+              title="Change the company with the Active Company switcher at the top of the page"
             >
-              <option value="">Select a company…</option>
-              {companies.map(company => (
-                <option key={company.id} value={company.id}>{company.name}</option>
-              ))}
-            </select>
+              <span className="text-xs font-semibold uppercase tracking-wide text-slate-400">Company</span>
+              <span className="font-medium text-slate-800">
+                {effectiveCompanyId ? effectiveCompanyLabel : 'None selected — use Active Company above'}
+              </span>
+            </span>
           )}
           <button onClick={downloadTemplate} className="px-4 py-2 lsc-button-ghost flex items-center gap-2 text-sm">
             <Download size={16} className="text-[var(--lsc-primary)]" /> Template
@@ -816,7 +840,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
           <button
             onClick={() => {
               if (!selectedBatch) {
-                alert('Create or select a batch first.');
+                notify('Create or select a batch first.');
                 return;
               }
               setIsAddingStudent(true);
@@ -1169,24 +1193,27 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
           </div>
           <div className="overflow-y-auto flex-1 scrollbar-thin scrollbar-thumb-slate-200 hover:scrollbar-thumb-slate-300">
             <div className="lsc-table-wrap">
-              <table className="w-full min-w-[1220px] text-left">
+              {/* Narrower than before (was 1220px): the company column only appears when the list really
+                  spans several companies, and face enrolment is one column instead of a name badge plus a
+                  status column. Still scrolls sideways on small screens (lsc-table-wrap). */}
+              <table className={`w-full ${showCompanyColumn ? 'min-w-[1020px]' : 'min-w-[880px]'} text-left`}>
                 <thead className="bg-white border-b border-slate-100 sticky top-0 z-10 shadow-sm">
                   <tr>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Company</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Batch</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Registration ID</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Full Name</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Email Address</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Mobile</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur text-center">Status</th>
-                    <th className="px-6 py-4 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur text-right">Actions</th>
+                    {showCompanyColumn && <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Company</th>}
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Batch</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Registration ID</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Full Name</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Email Address</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur">Mobile</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur text-center">Face ID</th>
+                    <th scope="col" className="px-4 py-3 text-xs font-bold text-slate-400 uppercase tracking-wider bg-slate-50/80 backdrop-blur text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-50">
                   {studentPaging.pageItems.map(student => (
                     <tr key={student.id} className="hover:bg-blue-50/30 transition-colors group">
-                      <td className="px-6 py-4 text-sm text-slate-600 font-medium">{student.company || effectiveCompanyLabel}</td>
-                      <td className="px-6 py-4 text-sm">
+                      {showCompanyColumn && <td className="px-4 py-3 text-sm text-slate-600 font-medium">{student.company || effectiveCompanyLabel}</td>}
+                      <td className="px-4 py-3 text-sm">
                         <div className="flex flex-wrap gap-1">
                           {student.batches.length > 0 ? student.batches.map(b => (
                             <span key={b.id} className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-blue-100 text-blue-700 text-[11px] font-semibold border border-blue-200">
@@ -1199,40 +1226,30 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
                           )}
                         </div>
                       </td>
-                      <td className="px-6 py-4 text-sm text-slate-500 font-mono group-hover:text-blue-600 transition-colors">{student.registrationId}</td>
-                      <td className="px-6 py-4 text-sm text-slate-900 font-semibold">
-                        <div className="flex items-center gap-2">
-                          <span>{student.fullName}</span>
-                          {student.enrolled ? (
-                            <span
-                              title={student.enrolledAt ? `Face enrolled ${student.enrolledAt}` : 'Face enrolled'}
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-700 text-[9px] font-bold uppercase tracking-wide border border-indigo-200"
-                            >
-                              <CheckCircle size={9} /> Face ID
-                            </span>
-                          ) : (
-                            <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-slate-100 text-slate-500 text-[9px] font-bold uppercase tracking-wide border border-slate-200">
-                              No Face ID
-                            </span>
-                          )}
-                        </div>
-                      </td>
-                      <td className="px-6 py-4 text-sm text-slate-500">{student.email || <span className="text-slate-300">—</span>}</td>
-                      <td className="px-6 py-4 text-sm text-slate-500 whitespace-nowrap font-mono">
+                      <td className="px-4 py-3 text-sm text-slate-500 font-mono group-hover:text-blue-600 transition-colors">{student.registrationId}</td>
+                      <td className="px-4 py-3 text-sm text-slate-900 font-semibold">{student.fullName}</td>
+                      <td className="px-4 py-3 text-sm text-slate-500 break-all">{student.email || <span className="text-slate-300">—</span>}</td>
+                      <td className="px-4 py-3 text-sm text-slate-500 whitespace-nowrap font-mono">
                         {student.mobile ? formatMobile(student.mobile) : <span className="text-slate-300 font-sans">—</span>}
                       </td>
-                      <td className="px-6 py-4 text-center">
+                      <td className="px-4 py-3 text-center">
                         {student.enrolled ? (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-teal-100 text-teal-700 text-[10px] font-bold uppercase tracking-wide border border-teal-200">
-                            <CheckCircle size={10} /> Enrolled
+                          <span
+                            title={student.enrolledAt ? `Face enrolled ${student.enrolledAt}` : 'Face enrolled'}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-teal-100 text-teal-700 text-[10px] font-bold uppercase tracking-wide border border-teal-200 whitespace-nowrap"
+                          >
+                            <CheckCircle size={10} aria-hidden="true" /> Enrolled
                           </span>
                         ) : (
-                          <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-700 text-[10px] font-bold uppercase tracking-wide border border-amber-200">
-                            <AlertCircle size={10} /> Pending
+                          <span
+                            title="No face photo enrolled yet"
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-amber-100 text-amber-700 text-[10px] font-bold uppercase tracking-wide border border-amber-200 whitespace-nowrap"
+                          >
+                            <AlertCircle size={10} aria-hidden="true" /> Not enrolled
                           </span>
                         )}
                       </td>
-                      <td className="px-6 py-4 text-right">
+                      <td className="px-4 py-3 text-right">
                         <div className="inline-flex items-center gap-1">
                           {selectedBatch && student.batches.some(b => b.id === selectedBatch.id) && (
                             <button
@@ -1270,7 +1287,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
                   ))}
                   {filteredStudents.length === 0 && (
                     <tr>
-                      <td colSpan={8} className="py-20 text-center text-slate-400">
+                      <td colSpan={showCompanyColumn ? 8 : 7} className="py-20 text-center text-slate-400">
                         <div className="flex flex-col items-center justify-center">
                           <div className="bg-slate-100 p-4 rounded-full mb-3">
                             <UserPlus size={24} className="text-slate-300" />
@@ -1280,7 +1297,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
                           ) : isSuperAdmin && superStudentsError ? (
                             <p className="text-red-600">Couldn't load this company's students: {superStudentsError}</p>
                           ) : isSuperAdmin && !effectiveCompanyId ? (
-                            <p>Select a company above to view its students.</p>
+                            <p>Select a company in the Active Company switcher above to view its students.</p>
                           ) : (
                             <>
                               <p>No students found for this company or filter.</p>
@@ -1308,6 +1325,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
       {mobileEditTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={() => !mobileSaveBusy && setMobileEditTarget(null)}>
           <form
+            ref={mobileDialogRef}
             className="lsc-card w-full max-w-md p-6 max-h-[90vh] overflow-y-auto"
             role="dialog"
             aria-modal="true"
@@ -1366,7 +1384,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
 
       {deleteStudentTarget && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={() => !deleteStudentBusy && setDeleteStudentTarget(null)}>
-          <div className="lsc-card w-full max-w-md p-6 max-h-[90vh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="delete-student-title" onClick={e => e.stopPropagation()}>
+          <div ref={deleteStudentDialogRef} className="lsc-card w-full max-w-md p-6 max-h-[90vh] overflow-y-auto" role="alertdialog" aria-modal="true" aria-labelledby="delete-student-title" onClick={e => e.stopPropagation()}>
             <div className="flex items-start gap-3">
               <div className="lsc-icon-tile-danger p-2.5 shrink-0">
                 <Trash2 size={18} />
@@ -1402,7 +1420,7 @@ export const StudentManager: React.FC<StudentManagerProps> = ({ students: propSt
 
       {confirmDeleteBatch && selectedBatch && (
         <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/40" onClick={() => !deleteBatchBusy && setConfirmDeleteBatch(false)}>
-          <div className="lsc-card w-full max-w-md p-6 max-h-[90vh] overflow-y-auto" role="dialog" aria-modal="true" aria-labelledby="delete-batch-title" onClick={e => e.stopPropagation()}>
+          <div ref={deleteBatchDialogRef} className="lsc-card w-full max-w-md p-6 max-h-[90vh] overflow-y-auto" role="alertdialog" aria-modal="true" aria-labelledby="delete-batch-title" onClick={e => e.stopPropagation()}>
             <div className="flex items-start gap-3">
               <div className="lsc-icon-tile-danger p-2.5 shrink-0">
                 <Trash2 size={18} />

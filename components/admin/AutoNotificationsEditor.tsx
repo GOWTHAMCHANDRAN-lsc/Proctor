@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { AlertCircle, Bell, CheckCircle, Clock, Info, Mail, MessageCircle, Plus, Trash2 } from 'lucide-react';
 import type { AutoNotification, AutoNotificationKind, Exam, ExamMailAttachment, ExamMailKind } from '../../types';
 import { epochToZonedInput, formatDateTimeInZone, resolveExamTimezone, zonedInputToEpoch } from '../../services/timezone';
@@ -26,7 +26,7 @@ export const AUTO_KIND_LABEL: Record<AutoNotificationKind, string> = {
 };
 const AUTO_KIND_HINT: Record<AutoNotificationKind, string> = {
   NOTIFY: 'The invitation with each student’s exam link, to every assigned student who has not started.',
-  REMINDER: 'The reminder (no link), to every assigned student who has not started — same as the Reminder button.',
+  REMINDER: 'The reminder (no link), to every assigned student who has not started — same as the Remind button.',
   BOTH: 'The invitation to students never sent a link, and the reminder to those who were.',
 };
 
@@ -282,6 +282,10 @@ export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = (
   const update = (key: string | undefined, patch: Partial<AutoNotification>) =>
     onChange(rows.map(r => (r.key === key ? { ...r, ...patch, legacy: false } : r)));
   const remove = (key: string | undefined) => onChange(rows.filter(r => r.key !== key));
+  // What is being typed in each row's "how long before" box. The saved value only changes on a
+  // valid number, but the box shows the text as typed, so it can be cleared and retyped (it used to
+  // snap back to the old number the moment it was emptied).
+  const [offsetDrafts, setOffsetDrafts] = useState<Record<string, string>>({});
   const add = (kind: AutoNotificationKind, offsetMinutes: number, whatsapp: boolean) => {
     if (rows.length >= AUTO_MAX_ROWS) return;
     onChange([...rows, {
@@ -299,8 +303,8 @@ export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = (
           <Bell size={16} /> Automatic notifications
         </h3>
         <p className="text-xs text-slate-500 mt-1">
-          Send the invitation or a reminder by itself at a set time — the same email / WhatsApp message as the Notify and
-          Reminder buttons, to the assigned students who have not started the exam. Only while the exam is published.
+          Send the invitation or a reminder by itself at a set time — the same email / WhatsApp message as the Invite and
+          Remind buttons on the exam card, to the assigned students who have not started the exam. Only while the exam is published.
         </p>
       </div>
 
@@ -384,11 +388,19 @@ export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = (
                       step="any"
                       aria-label="How long before the start"
                       className="w-20 px-2 py-1.5 border border-slate-200 rounded-lg text-sm"
-                      value={typedValue}
+                      value={offsetDrafts[row.key ?? `row-${idx}`] ?? typedValue}
                       onChange={e => {
-                        const n = Number(e.target.value);
-                        if (e.target.value === '' || !Number.isFinite(n)) return;
+                        const draftKey = row.key ?? `row-${idx}`;
+                        const text = e.target.value;
+                        setOffsetDrafts(prev => ({ ...prev, [draftKey]: text }));
+                        const n = Number(text);
+                        if (text === '' || !Number.isFinite(n)) return;
                         update(row.key, { offsetMinutes: Math.max(0, Math.round(n * UNIT_MINUTES[unit])), offsetUnit: unit });
+                      }}
+                      onBlur={() => {
+                        // Left empty: the box goes back to the time that is actually set.
+                        const draftKey = row.key ?? `row-${idx}`;
+                        setOffsetDrafts(prev => { const next = { ...prev }; delete next[draftKey]; return next; });
                       }}
                     />
                     <select
@@ -470,8 +482,8 @@ export const AutoNotificationsEditor: React.FC<AutoNotificationsEditorProps> = (
         <button type="button" disabled={full} onClick={() => add('BOTH', 0, true)} className={`${presetClass} border-slate-200 bg-white text-slate-700 hover:bg-slate-50`}>
           <Plus size={13} /> At exam start — Invitation + reminder
         </button>
-        <button type="button" disabled={full} onClick={() => add('REMINDER', 120, false)} className={`${presetClass} border-slate-200 bg-white text-slate-700 hover:bg-slate-50`}>
-          <Plus size={13} /> Custom
+        <button type="button" disabled={full} onClick={() => add('REMINDER', 120, false)} title="Adds a reminder 2 hours before the start, by email only. It is switched on; change the type, time and channels in the new row." className={`${presetClass} border-slate-200 bg-white text-slate-700 hover:bg-slate-50`}>
+          <Plus size={13} /> Custom (Reminder by email, 2 hours before — edit below)
         </button>
       </div>
       {rows.length > 0 && exam.status !== 'PUBLISHED' && (

@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { DeliveryLog, NotificationTemplate } from '../../types';
 import { apiGet, apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
+import { LoadErrorState, LoadingState, isShowableLoadError, loadErrorText } from './Feedback';
+import { useConfirm } from './Modal';
 import { Mail, MessageSquare, MessageCircle, RefreshCcw, Save, Trash2, Search } from 'lucide-react';
 
 const emptyTemplate: Omit<NotificationTemplate, 'id' | 'createdAt' | 'updatedAt'> = {
@@ -15,8 +17,11 @@ const emptyTemplate: Omit<NotificationTemplate, 'id' | 'createdAt' | 'updatedAt'
 export const Communications: React.FC = () => {
   const [templates, setTemplates] = useState<NotificationTemplate[]>([]);
   const [logs, setLogs] = useState<DeliveryLog[]>([]);
-  const [loadingTemplates, setLoadingTemplates] = useState(false);
-  const [loadingLogs, setLoadingLogs] = useState(false);
+  const [loadingTemplates, setLoadingTemplates] = useState(true);
+  const [loadingLogs, setLoadingLogs] = useState(true);
+  // A failed load is shown as such — not as "No templates yet" / "No delivery logs found".
+  const [templatesError, setTemplatesError] = useState('');
+  const [logsError, setLogsError] = useState('');
   const [activeTemplate, setActiveTemplate] = useState<NotificationTemplate | null>(null);
   const [draft, setDraft] = useState(emptyTemplate);
   const [search, setSearch] = useState('');
@@ -24,15 +29,31 @@ export const Communications: React.FC = () => {
   const [deletingId, setDeletingId] = useState<number | null>(null);
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null);
   const canSave = draft.name.trim() !== '' && draft.body.trim() !== '';
+  const [askConfirm, confirmView] = useConfirm();
+  // Unsaved edits in the editor (compared with the template it was opened from, or an empty draft).
+  const baseline = activeTemplate
+    ? { name: activeTemplate.name, channel: activeTemplate.channel, subject: activeTemplate.subject || '', body: activeTemplate.body, isDefault: activeTemplate.isDefault }
+    : emptyTemplate;
+  const isDirty = JSON.stringify({ ...draft, subject: draft.subject || '' }) !== JSON.stringify({ ...baseline, subject: baseline.subject || '' });
+  // Switching template / starting a new one used to drop unsaved edits without a word.
+  const confirmDiscard = async () => !isDirty || askConfirm({
+    title: 'Discard unsaved changes?',
+    message: `Your changes to ${activeTemplate ? `“${activeTemplate.name}”` : 'the new template'} have not been saved and will be lost.`,
+    confirmLabel: 'Discard changes',
+    cancelLabel: 'Keep editing',
+    danger: true,
+  });
 
   const loadTemplates = async () => {
     setLoadingTemplates(true);
     try {
       const data = await apiGet<{ templates: NotificationTemplate[] }>('templates.php');
       setTemplates(data?.templates || []);
+      setTemplatesError('');
     } catch (e) {
       console.error('Failed to load templates:', e);
       setTemplates([]);
+      setTemplatesError(isShowableLoadError(e) ? loadErrorText(e) : '');
     } finally {
       setLoadingTemplates(false);
     }
@@ -43,9 +64,11 @@ export const Communications: React.FC = () => {
     try {
       const data = await apiGet<{ logs: DeliveryLog[] }>('deliveries.php?limit=200');
       setLogs(data?.logs || []);
+      setLogsError('');
     } catch (e) {
       console.error('Failed to load delivery logs:', e);
       setLogs([]);
+      setLogsError(isShowableLoadError(e) ? loadErrorText(e) : '');
     } finally {
       setLoadingLogs(false);
     }
@@ -93,7 +116,7 @@ export const Communications: React.FC = () => {
 
   const handleDelete = async (template: NotificationTemplate) => {
     if (deletingId !== null) return;
-    if (!window.confirm(`Delete the template "${template.name}"? This cannot be undone.`)) return;
+    if (!(await askConfirm({ title: 'Delete this template?', message: `“${template.name}” will be deleted. This cannot be undone.`, confirmLabel: 'Delete template', danger: true }))) return;
     setDeletingId(template.id);
     setNotice(null);
     try {
@@ -127,6 +150,7 @@ export const Communications: React.FC = () => {
 
   return (
     <div className="space-y-6">
+      {confirmView}
       <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h2 className="lsc-title flex items-center gap-2">
@@ -151,6 +175,7 @@ export const Communications: React.FC = () => {
             <div className="text-sm font-semibold text-slate-800">Template Editor</div>
             <div className="text-xs text-slate-500 mt-0.5 truncate">
               {activeTemplate ? `Editing “${activeTemplate.name}”` : 'New template'}
+              {isDirty && <span className="ml-1.5 font-semibold text-amber-700">· Unsaved changes</span>}
             </div>
           </div>
           <div className="p-4 space-y-3">
@@ -214,7 +239,7 @@ export const Communications: React.FC = () => {
                 <Save size={14} /> {saving ? 'Saving…' : activeTemplate ? 'Update' : 'Save'}
               </button>
               <button
-                onClick={resetDraft}
+                onClick={async () => { if (await confirmDiscard()) resetDraft(); }}
                 className="flex-1 inline-flex items-center justify-center gap-2 px-3 py-2 rounded-lg border border-slate-200 text-sm text-slate-600 hover:bg-slate-50"
               >
                 New
@@ -225,15 +250,20 @@ export const Communications: React.FC = () => {
             <div className="p-4 text-xs text-slate-500 uppercase tracking-widest">Templates</div>
             <div className="max-h-[320px] overflow-y-auto">
               {loadingTemplates && (
-                <div className="px-4 pb-4 text-xs text-slate-400">Loading templates...</div>
+                <LoadingState label="Loading templates…" className="py-4" />
               )}
-              {!loadingTemplates && templates.length === 0 && (
+              {!loadingTemplates && templatesError && (
+                <LoadErrorState what="templates" detail={templatesError} onRetry={() => { void loadTemplates(); }} className="py-4" />
+              )}
+              {!loadingTemplates && !templatesError && templates.length === 0 && (
                 <div className="px-4 pb-4 text-xs text-slate-400">No templates yet.</div>
               )}
               {!loadingTemplates && templates.map(template => (
                 <div key={template.id} className="px-4 py-3 border-t border-slate-100 flex items-center justify-between">
                   <button
-                    onClick={() => {
+                    onClick={async () => {
+                      if (activeTemplate?.id === template.id) return;
+                      if (!(await confirmDiscard())) return;
                       setActiveTemplate(template);
                       setDraft({
                         name: template.name,
@@ -284,10 +314,13 @@ export const Communications: React.FC = () => {
             </div>
           </div>
           {loadingLogs && (
-            <div className="p-6 text-sm text-slate-400">Loading delivery logs...</div>
+            <LoadingState label="Loading delivery logs…" />
           )}
-          {!loadingLogs && filteredLogs.length === 0 && (
-            <div className="p-6 text-sm text-slate-400">No delivery logs found.</div>
+          {!loadingLogs && logsError && (
+            <LoadErrorState what="delivery logs" detail={logsError} onRetry={() => { void loadLogs(); }} />
+          )}
+          {!loadingLogs && !logsError && filteredLogs.length === 0 && (
+            <div className="p-6 text-sm text-slate-400">{logs.length > 0 ? 'No delivery logs match your search.' : 'No delivery logs yet.'}</div>
           )}
           {!loadingLogs && filteredLogs.length > 0 && (
             <div className="lsc-table-wrap">

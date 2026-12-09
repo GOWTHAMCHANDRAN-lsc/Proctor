@@ -1,9 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ExamSession, Student, Exam } from '../../types';
 import { Monitor, Wifi, MapPin, Search, AlertTriangle, Network, RotateCcw, ShieldAlert } from 'lucide-react';
-import { apiGet, apiPost } from '../../services/api';
+import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
 import { IncidentEvidenceDialog } from './IncidentEvidenceDialog';
+import { LoadErrorBanner, LoadErrorState, LoadingState, isShowableLoadError, loadErrorText, useNotices } from './Feedback';
+import { useConfirm } from './Modal';
 
 interface MonitoringProps {
   sessions: ExamSession[];
@@ -36,6 +38,9 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'SUSPICIOUS'>('ALL');
   const [resettingKey, setResettingKey] = useState<string | null>(null);
+  // In-app notices and confirm dialogs in place of window.alert() / window.confirm().
+  const [notify, noticeView] = useNotices();
+  const [askConfirm, confirmView] = useConfirm();
   // The attempt whose proctoring incidents + evidence are open in the evidence dialog.
   const [evidenceFor, setEvidenceFor] = useState<null | {
     examId: string; studentId: string; fromTs: number; toTs: number | null; candidate: string; examTitle: string;
@@ -53,6 +58,9 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
   const [hasOlder, setHasOlder] = useState(false);
   const [loadingOlder, setLoadingOlder] = useState(false);
   const olderLoadedRef = useRef(false);
+  // A failed load is shown as such — never as an empty / stale table with no explanation.
+  const [recentError, setRecentError] = useState('');
+  const [olderError, setOlderError] = useState('');
 
   const loadRecent = async () => {
     try {
@@ -64,8 +72,10 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
         setOlderCursor(res?.nextBefore ?? null);
         setHasOlder(rows.length > 0 && res?.nextBefore != null);
       }
+      setRecentError('');
     } catch (e) {
       console.error('Failed to load sessions:', e);
+      if (isShowableLoadError(e)) setRecentError(loadErrorText(e));
     }
   };
   const loadRecentRef = useRef(loadRecent);
@@ -89,8 +99,10 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
       setOlder(prev => [...prev, ...rows]);
       setOlderCursor(res?.nextBefore ?? null);
       setHasOlder(!!res?.hasMore);
+      setOlderError('');
     } catch (e) {
       console.error('Failed to load older sessions:', e);
+      if (isShowableLoadError(e)) setOlderError(loadErrorText(e));
     } finally {
       setLoadingOlder(false);
     }
@@ -155,6 +167,7 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
         item.examTitle.toLowerCase().includes(searchTerm.toLowerCase());
 
     const isSuspicious = item.isIpChanged || item.isDeviceChanged || item.isLocationChanged;
+    // "Flagged, in progress" deliberately leaves finished attempts out (the button says so).
     if (filterType === 'SUSPICIOUS') return matchesSearch && isSuspicious && item.isActive;
     return matchesSearch;
   });
@@ -163,14 +176,16 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
 
   return (
     <div className="space-y-6">
+      {noticeView}
+      {confirmView}
       <div className="flex flex-col gap-4 xl:flex-row xl:items-end xl:justify-between">
         <div>
            <h2 className="lsc-title flex items-center gap-2">
-             <Network className="text-[var(--lsc-primary)]" /> Network Monitoring
+             <Network className="text-[var(--lsc-primary)]" aria-hidden="true" /> Monitoring
            </h2>
-           <p className="lsc-subtitle mt-1">Real-time IP analysis, device changes, and anomaly detection.</p>
+           <p className="lsc-subtitle mt-1">Network and device checks for each attempt: IP, device and location changes.</p>
         </div>
-        
+
         <div className="flex flex-wrap gap-3">
             <div className="lsc-panel px-4 py-3 flex items-center gap-3">
                 <div className="p-2 bg-teal-100 text-teal-600 rounded-full">
@@ -186,31 +201,52 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
 
       {/* Control Bar */}
       <div className="lsc-panel p-4 flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
-         <div className="flex items-center gap-2">
-            <button 
-                onClick={() => setFilterType('ALL')}
-                className={`px-4 py-2 rounded-lg text-sm font-medium transition-colors ${filterType === 'ALL' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'}`}
-            >
-                All Sessions
-            </button>
-            <button 
-                onClick={() => setFilterType('SUSPICIOUS')}
-                className={`flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${filterType === 'SUSPICIOUS' ? 'bg-[#d93025] text-white shadow-sm' : 'text-slate-600 hover:bg-orange-50 hover:text-orange-600'}`}
-            >
-                <AlertTriangle size={16} /> Suspicious Only
-            </button>
+         <div className="flex flex-col gap-1">
+           <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Which sessions to show">
+              <button
+                  type="button"
+                  onClick={() => setFilterType('ALL')}
+                  aria-pressed={filterType === 'ALL'}
+                  className={`min-h-[40px] px-4 py-2 rounded-lg text-sm font-medium transition-colors ${filterType === 'ALL' ? 'bg-slate-900 text-white shadow-sm' : 'text-slate-600 hover:bg-slate-100'}`}
+              >
+                  All sessions
+              </button>
+              <button
+                  type="button"
+                  onClick={() => setFilterType('SUSPICIOUS')}
+                  aria-pressed={filterType === 'SUSPICIOUS'}
+                  aria-describedby="monitoring-flagged-hint"
+                  className={`min-h-[40px] flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-colors ${filterType === 'SUSPICIOUS' ? 'bg-[#d93025] text-white shadow-sm' : 'text-slate-600 hover:bg-orange-50 hover:text-orange-600'}`}
+              >
+                  <AlertTriangle size={16} aria-hidden="true" /> Flagged, in progress
+              </button>
+           </div>
+           <p id="monitoring-flagged-hint" className="text-[11px] text-slate-500">
+             {filterType === 'SUSPICIOUS'
+               ? 'Showing running attempts with an IP, device or location change. Finished attempts are hidden — switch to All sessions to see them.'
+               : 'Flagged = the IP, device or location changed during the attempt.'}
+           </p>
          </div>
          <div className="relative">
-             <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
-             <input 
-                type="text" 
-                placeholder="Search IP, Student, or Exam..."
+             <label htmlFor="monitoring-search" className="sr-only">Search sessions by IP, student or exam</label>
+             <Search className="absolute left-3 top-2.5 text-slate-400" size={16} aria-hidden="true" />
+             <input
+                id="monitoring-search"
+                type="search"
+                placeholder="Search IP, student or exam…"
                 className="pl-9 pr-4 py-2 border border-slate-200 rounded-lg outline-none w-full sm:w-64 text-sm bg-white"
                 value={searchTerm}
                 onChange={e => setSearchTerm(e.target.value)}
              />
          </div>
       </div>
+
+      {recentError && recent !== null && (
+        <LoadErrorBanner text={`Couldn't refresh sessions — showing the last loaded list. ${recentError}`} onRetry={() => { void loadRecent(); }} />
+      )}
+      {recentError && recent === null && displayData.length > 0 && (
+        <LoadErrorBanner text={`Couldn't load the latest sessions — the list below may be incomplete or out of date. ${recentError}`} onRetry={() => { void loadRecent(); }} />
+      )}
 
       {/* Data Grid */}
       <div className="lsc-panel overflow-hidden">
@@ -221,7 +257,7 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                      <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs">Student</th>
                      <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs">Active Exam</th>
                      <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs">Network Identity (IP)</th>
-                     <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs">Device / MAC</th>
+                     <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs">Location &amp; device</th>
                      <th className="px-6 py-4 font-semibold text-slate-500 uppercase tracking-wider text-xs text-right">Actions</th>
                  </tr>
              </thead>
@@ -308,18 +344,20 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                          </td>
                          <td className="px-6 py-4 text-right">
                              <div className="flex justify-end items-center gap-3">
-                                 <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border ${session.isIpChanged || session.isDeviceChanged || session.isLocationChanged ? 'bg-red-100 text-red-700 border-red-200' : 'bg-teal-100 text-teal-700 border-teal-200'}`}>
+                                 <div className={`flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border ${session.isIpChanged || session.isDeviceChanged || session.isLocationChanged ? 'bg-red-100 text-red-700 border-red-200' : 'bg-slate-100 text-slate-600 border-slate-200'}`}>
                                      {session.isIpChanged || session.isDeviceChanged || session.isLocationChanged ? (
                                          <>
                                            <AlertTriangle size={12} /> FLAGGED
                                          </>
                                      ) : session.isActive ? (
-                                         <>
-                                            <Monitor size={12} /> SECURE
-                                         </>
+                                         // Only means "no IP / device / location change seen" — not a
+                                         // verdict on the attempt as a whole.
+                                         <span className="inline-flex items-center gap-1.5" title="No IP, device or location change detected">
+                                            <Monitor size={12} aria-hidden="true" /> NO CHANGES
+                                         </span>
                                      ) : (
                                          <>
-                                           <Monitor size={12} /> INACTIVE
+                                           <Monitor size={12} aria-hidden="true" /> FINISHED
                                          </>
                                      )}
                                  </div>
@@ -351,11 +389,13 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                                      ) : (
                                      <button
                                        onClick={async () => {
-                                         if (!window.confirm(
-                                           session.status === 'COMPLETED'
-                                             ? "This student already completed the exam. Renewing keeps their previous attempt on record (marked as superseded) and lets them start a brand-new attempt on the same link. Continue?"
-                                             : 'Renew this link? The current in-progress attempt will be preserved on record as superseded, and the student can start a fresh attempt.'
-                                         )) {
+                                         if (!(await askConfirm({
+                                           title: 'Renew this link?',
+                                           message: session.status === 'COMPLETED'
+                                             ? 'This student already completed the exam. Renewing keeps their previous attempt on record (marked as superseded) and lets them start a brand-new attempt on the same link.'
+                                             : 'The current attempt is kept on record (marked as superseded), and the student can start a fresh attempt on the same link.',
+                                           confirmLabel: 'Renew link',
+                                         }))) {
                                            return;
                                          }
                                          const key = `${session.examId}:${session.studentId}`;
@@ -366,11 +406,11 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                                              examId: session.examId,
                                              studentId: session.studentId
                                            });
-                                           alert('Link renewed. The previous attempt was preserved (not deleted) and the student can start again.');
+                                           notify(`Link renewed for ${session.studentName}. The previous attempt was preserved (not deleted) and the student can start again.`, 'success');
                                            await refreshAll();
                                          } catch (e) {
                                            console.error(e);
-                                           alert('Failed to renew link.');
+                                           notify(`Couldn't renew the link. ${getApiErrorMessage(e, 'Please try again.')}`);
                                          } finally {
                                            setResettingKey(null);
                                          }
@@ -386,7 +426,11 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                                      {canResetMac && (
                                      <button
                                        onClick={async () => {
-                                         if (!window.confirm('Reset the MAC binding? The student will be able to continue this exam from a different device.')) {
+                                         if (!(await askConfirm({
+                                           title: 'Reset the device binding?',
+                                           message: 'The student will be able to continue this exam from a different device.',
+                                           confirmLabel: 'Reset binding',
+                                         }))) {
                                            return;
                                          }
                                          const key = `mac:${session.examId}:${session.studentId}`;
@@ -397,11 +441,11 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                                              examId: session.examId,
                                              studentId: session.studentId
                                            });
-                                           alert('MAC binding reset. Student can now take exam from a different device.');
+                                           notify(`Device binding reset for ${session.studentName}. They can now continue from a different device.`, 'success');
                                            await refreshAll();
                                          } catch (e) {
                                            console.error(e);
-                                           alert('Failed to reset MAC binding.');
+                                           notify(`Couldn't reset the device binding. ${getApiErrorMessage(e, 'Please try again.')}`);
                                          } finally {
                                            setResettingKey(null);
                                          }
@@ -422,9 +466,13 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                  {displayData.length === 0 && (
                      <tr>
                          <td colSpan={5} className="py-12 text-center text-slate-400">
-                             {filterType === 'SUSPICIOUS'
-                               ? 'No active sessions are flagged right now.'
-                               : 'No sessions match your criteria.'}
+                             {recent === null && recentError ? (
+                               <LoadErrorState what="sessions" detail={recentError} onRetry={() => { void loadRecent(); }} className="py-0" />
+                             ) : recent === null ? (
+                               <LoadingState label="Loading sessions…" className="py-0" />
+                             ) : filterType === 'SUSPICIOUS'
+                               ? 'No running attempts are flagged right now. Finished attempts are not shown with this filter.'
+                               : sessions.length > 0 ? 'No sessions match your search.' : 'No sessions in the last 24 hours.'}
                          </td>
                      </tr>
                  )}
@@ -439,6 +487,9 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                  ? 'Showing running attempts and those started in the last 24 hours.'
                  : `Showing running attempts, the last 24 hours and ${older.length} older attempt${older.length === 1 ? '' : 's'}.`}
              </span>
+             {olderError && (
+               <span role="alert" className="text-rose-700">Couldn't load older attempts. {olderError}</span>
+             )}
              {hasOlder && (
                <button
                  type="button"
@@ -446,7 +497,7 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, s
                  disabled={loadingOlder}
                  className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-60"
                >
-                 {loadingOlder ? 'Loading…' : 'Load older'}
+                 {loadingOlder ? 'Loading…' : olderError ? 'Retry' : 'Load older'}
                </button>
              )}
            </div>

@@ -111,6 +111,12 @@ summary:focus-visible,
   box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--lsc-ring-strong);
 }
 
+/* Custom switches are a visually hidden checkbox (.sr-only) inside a drawn track: put the same ring
+   on the track when the hidden checkbox has keyboard focus (it was invisible before). */
+:where(div, span):has(> input.sr-only:focus-visible) {
+  box-shadow: 0 0 0 2px #fff, 0 0 0 4px var(--lsc-ring-strong);
+}
+
 /* Disabled controls read as unavailable, consistently. */
 button:disabled,
 [role='button'][aria-disabled='true'] {

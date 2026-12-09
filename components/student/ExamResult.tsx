@@ -52,13 +52,14 @@ const StarRating = ({ label, value, onChange, disabled }: { label: string; value
 
 export const ExamResult: React.FC<ExamResultProps> = ({ exam, student, answers, questions, sessionId, result, submitting = false, submissionSynced = true, resubmitting = false, onRetrySubmission }) => {
   const questionsToGrade = questions || exam.questions;
-  // Scores are shown only when the exam allows it AND the server has returned them.
-  const showResults = (exam.showResults ?? false) && !!result;
+  // Only a confirmed submission is "completed" — until then the candidate must keep the page open.
+  const completed = submissionSynced && !submitting;
+  // Scores (and PASSED / FAILED) are shown only when the exam allows it, the server has returned them
+  // AND the submission is confirmed — never while it is still going through.
+  const showResults = (exam.showResults ?? false) && !!result && completed;
   // Per-exam switch (exam editor → Candidate Feedback); exams saved before it existed ask for feedback.
   const feedbackEnabled = exam.feedbackEnabled !== false;
   const feedbackRef = useRef<HTMLDivElement>(null);
-  // Only a confirmed submission is "completed" — until then the candidate must keep the page open.
-  const completed = submissionSynced && !submitting;
 
   // Auto-scroll to feedback after a short delay so the student sees it.
   useEffect(() => {
@@ -198,8 +199,8 @@ export const ExamResult: React.FC<ExamResultProps> = ({ exam, student, answers, 
         <div className="flex-1">
           <p className="text-sm font-semibold text-amber-900">Submission not yet confirmed</p>
           <p className="text-xs text-amber-800 mt-1">
-            We couldn't reach the server to confirm your submission — the score below is calculated on your device only.
-            Please stay on this page and retry, or contact your administrator if it keeps failing.
+            We couldn't reach the exam server to confirm your submission. Please keep this page open and retry, or contact
+            your administrator if it keeps failing. Your result will appear here once the submission is confirmed.
           </p>
           {onRetrySubmission && (
             <button

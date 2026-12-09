@@ -12,6 +12,7 @@ import { resolveExamTimezone, formatScheduleLabel } from '../../services/timezon
 import { grabEvidenceFrames, composeEvidence, releaseEvidenceFrames, TIMELINE_SNAPSHOT_OPTIONS, type EvidenceFrames, type EvidenceFocus } from '../../services/evidenceCapture';
 import { EvidenceClipRecorder, type ClipUpload } from '../../services/evidenceClipRecorder';
 import { violationDisplayLabel } from '../../services/violationLabels';
+import { candidateViolationMessage, candidateViolationTitle } from '../../services/candidateCopy';
 
 type ViolationCategory = 'camera' | 'microphone' | 'fullscreen' | 'copyPaste' | 'tabSwitch' | 'environment';
 
@@ -2497,7 +2498,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         if (result?.flagged) {
           triggerProctorFeedback(
             'LOCATION_CHANGE',
-            `Suspicious location movement detected (${result.distanceFromStartM ?? 'unknown'}m from exam start).`,
+            `Suspicious location movement detected (${result.distanceFromStartM != null ? `${result.distanceFromStartM} m` : 'unknown distance'} from exam start).`,
             {
               confidence: 0.82,
               metadata: {
@@ -4038,8 +4039,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       setFeedbackBanner(prev => ({ ...prev, show: false }));
       setLimitWarning({
         title: remaining <= 1 ? `Final warning (${warning.count} of ${warning.limit})` : `Warning ${warning.count} of ${warning.limit}`,
-        what: violationDisplayLabel(type, metadata),
-        detail: description,
+        what: candidateViolationTitle(type, violationDisplayLabel(type, metadata)),
+        // Candidate-facing wording (services/candidateCopy.ts); the recorded description is unchanged.
+        detail: candidateViolationMessage(type, metadata, description),
         count: warning.count,
         limit: warning.limit,
         category,
@@ -4052,11 +4054,13 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
 
     if (feedbackTimeoutRef.current) clearTimeout(feedbackTimeoutRef.current);
 
-    // The stored description stays as-is (it's the evidence text). When the event can't end the
+    // The stored description stays as-is (it's the evidence text); the candidate reads the friendly,
+    // second-person line for the event (services/candidateCopy.ts). When the event can't end the
     // exam, the toast adds neutral "recorded" copy so it never reads as a threat.
+    const shownMsg = candidateViolationMessage(type, metadata, description);
     const toastMsg = (autoTerminateOnLimit && counts) || /logged|recorded/i.test(description)
-      ? description
-      : `${description} This has been recorded.`;
+      ? shownMsg
+      : `${shownMsg} This has been recorded.`;
     setFeedbackBanner({ show: true, msg: toastMsg, type: type === 'COPY_PASTE' ? 'error' : 'warning' });
 
     feedbackTimeoutRef.current = setTimeout(() => {
@@ -4606,9 +4610,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       onContextMenu={isProctored ? e => e.preventDefault() : undefined}
     >
       {resumePending && (
-        <div className="fixed inset-0 z-[190] bg-slate-900/40 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[190] bg-slate-900/40 flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-resume-title">
           <div className="bg-white/95 backdrop-blur rounded-2xl shadow-2xl p-8 max-w-md w-full border border-slate-200 text-center">
-            <h2 className="text-2xl font-bold text-slate-900">Resume your attempt?</h2>
+            <h2 id="pg-resume-title" className="text-2xl font-bold text-slate-900">Resume your attempt?</h2>
             <p className="text-slate-600 mt-2">
               We found a saved attempt. Resuming in <span className="font-semibold text-slate-900">{resumeCountdown}s</span>.
             </p>
@@ -4711,9 +4715,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
 
       {permissionStatus === 'granted' && streamLost && (
         // Opaque: the questions stay hidden while the exam is paused.
-        <div className="fixed inset-0 z-[200] bg-slate-900/90 backdrop-blur-md flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[200] bg-slate-900/90 backdrop-blur-md flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-stream-lost-title">
           <div className="bg-white rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
-            <h2 className="text-2xl font-bold text-slate-900">Recording Interrupted</h2>
+            <h2 id="pg-stream-lost-title" className="text-2xl font-bold text-slate-900">Recording Interrupted</h2>
             <p className="text-slate-600 mt-2">
               Your camera, microphone, or screen share was disconnected. All recordings are compulsory — please reconnect all devices and refresh the page.
             </p>
@@ -4737,9 +4741,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       )}
 
       {permissionStatus === 'granted' && fullscreenBlocked && (
-        <div className="fixed inset-0 z-[200] bg-slate-900/40 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[200] bg-slate-900/40 flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-fullscreen-title">
           <div className="bg-white/95 backdrop-blur rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
-            <h2 className="text-2xl font-bold text-slate-900">Fullscreen Required</h2>
+            <h2 id="pg-fullscreen-title" className="text-2xl font-bold text-slate-900">Fullscreen Required</h2>
             <p className="text-slate-600 mt-2">
               This exam must remain in fullscreen mode. Please re-enter fullscreen to continue.
             </p>
@@ -4764,9 +4768,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
 
 
       {permissionStatus === 'granted' && enrollmentPending && (
-        <div className="fixed inset-0 z-[210] bg-slate-900/60 flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-[210] bg-slate-900/60 flex items-center justify-center p-4" role="alertdialog" aria-modal="true" aria-labelledby="pg-enroll-title">
           <div className="bg-white/95 backdrop-blur rounded-2xl shadow-2xl p-8 max-w-md w-full text-center border border-slate-200">
-            <h2 className="text-2xl font-bold text-slate-900">Verify Your Identity</h2>
+            <h2 id="pg-enroll-title" className="text-2xl font-bold text-slate-900">Verify Your Identity</h2>
             <p className="text-slate-600 mt-2 text-sm">
               Before starting, we need to enroll your face for identity verification. Look straight at the
               camera in good lighting and keep your full face visible.
@@ -4918,7 +4922,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
             </div>
             
             <div className="flex flex-wrap items-center gap-3">
-                <div className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-[10px] sm:text-xs font-semibold border ${
+                {/* This pill tracks the copy kept in this browser; answers also go to the exam server
+                    every 20 seconds and with the final submit. Worded so it doesn't claim more. */}
+                <div
+                  title="Your answers are saved in this browser as you go, and sent to the exam server every 20 seconds and when you submit."
+                  className={`flex items-center gap-2 px-3 py-1.5 rounded-full text-[10px] sm:text-xs font-semibold border ${
                   autosaveStatus === 'saving'
                     ? 'bg-amber-50 text-amber-700 border-amber-200'
                     : 'bg-teal-50 text-teal-700 border-teal-200'
@@ -4926,12 +4934,19 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
                   <span className={`w-2 h-2 rounded-full ${
                     autosaveStatus === 'saving' ? 'bg-amber-500 animate-pulse' : 'bg-teal-500'
                   }`}></span>
-                  {autosaveStatus === 'saving' ? 'Saving...' : 'Saved'}
+                  {autosaveStatus === 'saving' ? 'Saving…' : 'Saved on this device'}
                 </div>
-                <div className={`flex items-center gap-2 px-4 py-1.5 rounded-full font-mono text-xs sm:text-sm font-semibold transition-colors ${timeLeft < 300 ? 'bg-amber-50 text-amber-700 animate-pulse' : 'bg-slate-100 text-slate-700'}`}>
-                   <Clock size={14} />
-                   <span>{formatTime(timeLeft)}</span>
+                <div role="timer" aria-label={`Time left: ${formatTime(timeLeft)}`} className={`flex items-center gap-2 px-4 py-1.5 rounded-full font-mono text-xs sm:text-sm font-semibold transition-colors ${timeLeft < 300 ? 'bg-amber-50 text-amber-700 animate-pulse' : 'bg-slate-100 text-slate-700'}`}>
+                   <Clock size={14} aria-hidden="true" />
+                   <span aria-hidden="true">{formatTime(timeLeft)}</span>
                 </div>
+                {/* Screen readers: announced only when crossing 10, 5 and 1 minute(s) left (the text only
+                    changes at those points), never every second. */}
+                <span className="sr-only" role="status" aria-live="polite">
+                  {timeLeft > 0 && timeLeft <= 60 ? '1 minute left in the exam.'
+                    : timeLeft > 60 && timeLeft <= 300 ? '5 minutes left in the exam.'
+                      : timeLeft > 300 && timeLeft <= 600 ? '10 minutes left in the exam.' : ''}
+                </span>
                 {sectionTimeLeft !== null && (
                   <div className={`flex items-center gap-2 px-4 py-1.5 rounded-full font-mono text-xs sm:text-sm font-semibold transition-colors ${sectionTimeLeft < 60 ? 'bg-orange-50 text-orange-700 animate-pulse' : 'bg-blue-50 text-blue-700'}`}>
                     <Disc size={14} />

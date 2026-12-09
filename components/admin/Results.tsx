@@ -1,11 +1,21 @@
-﻿import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Award, Ban, BarChart3, CheckCircle2, ChevronDown, ClipboardList, Download, FileText, GraduationCap, Search, ShieldAlert, TrendingUp, Trophy, UserX, Users, XCircle } from 'lucide-react';
-import { apiGet, apiPost } from '../../services/api';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AlertCircle, ArrowDown, ArrowUp, ArrowUpDown, Award, Ban, BarChart3, CheckCircle2, ChevronDown, ChevronLeft, ChevronRight,
+  ClipboardList, Download, FileText, GraduationCap, Info, Pencil, Printer, RefreshCw, Search, ShieldAlert, TrendingUp, Trophy,
+  UserX, Users, X, XCircle,
+} from 'lucide-react';
+import { apiGet, apiPost, getApiErrorMessage } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
-import { Exam, ExamResultRecord, QuestionType, ResultAuditLog, SessionFeedback, Student, UserRole, isManualGraded } from '../../types';
+import { Exam, ExamResultRecord, QuestionType, ResultAnswer, ResultAuditLog, Student, UserRole, isManualGraded } from '../../types';
 import { formatResultAnswer } from '../../services/answerFormat';
-import { resolveExamTimezone, formatScheduleShort } from '../../services/timezone';
-import { groupViolationEpisodes, formatEpisodeDuration } from '../../services/violationEpisodes';
+import { formatScheduleShort, resolveExamTimezone, timezoneName } from '../../services/timezone';
+import {
+  FeedbackRow, OUTCOME_LABEL, Outcome, OverallReport, QuestionAnalyticsRow, ReportData, ReportViolation,
+  answerSheetCsvRows, attemptText, buildAnswerSheetHtml, buildDossierSection, buildExamReportHtml, buildOverallReportHtml,
+  buildRosterReportHtml, buildStudentExamPdf, downloadCsv, examRoster, feedbackInRange, fetchIncidents, fileStamp, isFinalAttempt,
+  loadSnapshots, notAttemptedCsvRows, openReportWindow, outcomeOf, percentText, resultPercent, rosterCsvRows,
+  questionTypeLabel, rosterRows, safeFileName, scoreText, summarizeResults, timeTakenText, violationLabel, wrapPrintDocument,
+} from '../../services/resultReports';
 import { downloadXlsx } from '../../services/xlsxExport';
 import { attendanceRows, attendanceSheet, examWorkbookSheets, resultsSheet } from '../../services/resultSheets';
 
@@ -16,19 +26,29 @@ interface ResultsProps {
   role?: UserRole;
 }
 
+type TabId = 'results' | 'notAttempted' | 'analytics' | 'report';
+type OutcomeFilter = 'ALL' | Outcome;
+type SortKey = 'student' | 'exam' | 'result' | 'score' | 'violations' | 'started' | 'time';
+type AnswerFilter = 'ALL' | 'INCORRECT' | 'UNANSWERED' | 'PENDING';
+type BusyKey = 'dossier' | 'batch' | 'roster' | 'examReport' | 'zip';
+
 // Stable empty list for the not-attempted roster when no exam is selected — a fresh `[]` each render
 // would make the paging hook recompute its slice on every pass.
 const EMPTY_ROSTER: never[] = [];
 
-// Same source App.tsx uses for the signed-in role; only consulted when no `role` prop is passed.
-const getStoredStaffRole = (): string => {
-  if (typeof window === 'undefined') return UserRole.ADMIN;
+const NO_SHOW_REASON = 'No-show — never opened the exam';
+
+// Same source App.tsx uses for the signed-in staff member; only consulted when no `role` prop is passed.
+const getStoredAuth = (): { role: string; name: string } => {
+  if (typeof window === 'undefined') return { role: UserRole.ADMIN, name: '' };
   try {
-    const raw = localStorage.getItem('pg_admin_auth');
-    if (!raw) return UserRole.ADMIN;
-    return String(JSON.parse(raw)?.role || UserRole.ADMIN).trim().toUpperCase();
+    const parsed = JSON.parse(localStorage.getItem('pg_admin_auth') || 'null');
+    return {
+      role: String(parsed?.role || UserRole.ADMIN).trim().toUpperCase(),
+      name: String(parsed?.fullName || parsed?.email || '').trim(),
+    };
   } catch {
-    return UserRole.ADMIN;
+    return { role: UserRole.ADMIN, name: '' };
   }
 };
 
@@ -44,143 +64,94 @@ const getActiveCompanyScope = (): string => {
   }
 };
 
-// Spreadsheet apps execute a cell that starts with = + - @ (or a tab/CR) as a formula. Student names,
-// free-text answers and feedback all flow into these exports, so neutralise them with a leading
-// apostrophe — but leave plain numbers (e.g. "-1" marks) and the "-" placeholder untouched.
-const neutraliseCsvFormula = (str: string): string =>
-  /^[=+\-@\t\r]/.test(str) && str !== '-' && !/^-?\d+(\.\d+)?%?$/.test(str) ? `'${str}` : str;
+/** "13 Jul 2026, 3:30 pm" in the exam's timezone — the compact form the table uses. */
+const shortWhen = (epoch: number, tz: string): string => {
+  if (!epoch) return '—';
+  return new Date(epoch).toLocaleString('en-GB', {
+    day: 'numeric', month: 'short', year: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true, timeZone: tz,
+  });
+};
 
-interface QuestionAnalytics {
-  questionId: string;
-  questionText: string;
-  questionType: string;
-  marks: number;
-  attempts: number;
-  gradedAttempts: number;
-  correctRate: number;
-  difficulty: number;
-  avgAwardedMarks: number;
-  avgTimeSec: number;
-  discrimination: number;
-}
+const OUTCOME_ORDER: Record<Outcome, number> = { PASS: 0, PENDING: 1, FAIL: 2, TERMINATED: 3 };
 
-interface EnterpriseReport {
-  generatedAt: number;
-  dateFilter: { from: string; to: string } | null;
-  summary: {
-    exams: number;
-    students: number;
-    sessions: number;
-    completed: number;
-    terminated: number;
-    violations: number;
-    completionRate: number;
-    passRate: number;
-    avgPercent: number;
-  };
-  byExam: Array<{
-    id: string;
-    title: string;
-    status: string;
-    attempts: number;
-    completed: number;
-    terminated: number;
-    passed: number;
-    passRate: number;
-    avgPercent: number;
-    violations: number;
-  }>;
-  byBatch: Array<{
-    id: number;
-    name: string;
-    students: number;
-    attempts: number;
-    completed: number;
-    terminated: number;
-    passed: number;
-    passRate: number;
-    avgPercent: number;
-    violations: number;
-  }>;
-  byStudent: Array<{
-    id: string;
-    name: string;
-    registrationId: string;
-    batch?: string | null;
-    attempts: number;
-    completed: number;
-    terminated: number;
-    passed: number;
-    passRate: number;
-    avgPercent: number;
-    violations: number;
-  }>;
-  violationsByType: Array<{ type: string; count: number }>;
-  violationTimeline: Array<{ date: string; count: number }>;
-  recentViolations: Array<{
-    id: number;
-    sessionId: number;
-    examTitle: string;
-    studentName: string;
-    registrationId: string;
-    batch?: string | null;
-    timestamp: number;
-    type: string;
-    description: string;
-  }>;
-}
+const isUnanswered = (a: ResultAnswer): boolean =>
+  (a.answerOptionIndex === null || a.answerOptionIndex === undefined)
+  && (a.answerText === null || a.answerText === undefined || a.answerText === '')
+  && (a.answerJson === null || a.answerJson === undefined
+    || (Array.isArray(a.answerJson) && a.answerJson.length === 0)
+    || (typeof a.answerJson === 'object' && !Array.isArray(a.answerJson) && Object.keys(a.answerJson).length === 0));
+
+const needsGrading = (a: ResultAnswer): boolean =>
+  isManualGraded(a.questionType) && (a.awardedMarks === null || a.awardedMarks === undefined);
 
 export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
   // Regrading and certificate issuance are ADMIN / SUPER_ADMIN actions (the API rejects anyone else);
   // a read-only VIEWER must not be offered them.
-  const effectiveRole = role ?? getStoredStaffRole();
+  const storedAuth = useMemo(getStoredAuth, []);
+  const effectiveRole = role ?? storedAuth.role;
   const canManageResults = effectiveRole === UserRole.ADMIN || effectiveRole === UserRole.SUPER_ADMIN;
   const companyScope = getActiveCompanyScope();
+
   const [results, setResults] = useState<ExamResultRecord[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [loadError, setLoadError] = useState('');
   const [selectedExamId, setSelectedExamId] = useState<string>('ALL');
   const [selectedStudentId, setSelectedStudentId] = useState<string>('ALL');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'COMPLETED' | 'TERMINATED'>('ALL');
-  const [activeTab, setActiveTab] = useState<'results' | 'analytics' | 'report'>('results');
-  const [notAttemptedOpen, setNotAttemptedOpen] = useState(false);
-  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null);
   const [search, setSearch] = useState('');
-  const [loading, setLoading] = useState(false);
-  const [loadError, setLoadError] = useState<string>('');
+  const [outcomeFilter, setOutcomeFilter] = useState<OutcomeFilter>('ALL');
+  const [showEarlier, setShowEarlier] = useState(false);
+  const [sort, setSort] = useState<{ key: SortKey; dir: 'asc' | 'desc' }>({ key: 'started', dir: 'desc' });
+  const [activeTab, setActiveTab] = useState<TabId>('results');
+  const [selectedSessionId, setSelectedSessionId] = useState<number | null>(null);
+  const [answerFilter, setAnswerFilter] = useState<AnswerFilter>('ALL');
+
   const [saving, setSaving] = useState(false);
   const [editMode, setEditMode] = useState(false);
   const [draftMarks, setDraftMarks] = useState<Record<string, string>>({});
-  const [graderName, setGraderName] = useState('Admin');
+  const [graderName, setGraderName] = useState(storedAuth.name || 'Admin');
   const [gradeNote, setGradeNote] = useState('');
   const [auditLogs, setAuditLogs] = useState<ResultAuditLog[]>([]);
   const [auditLoading, setAuditLoading] = useState(false);
-  const [analytics, setAnalytics] = useState<QuestionAnalytics[]>([]);
+
+  const [analytics, setAnalytics] = useState<QuestionAnalyticsRow[]>([]);
   const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  // A failed analytics load is shown as such (with Retry) instead of "No analytics yet".
+  const [analyticsError, setAnalyticsError] = useState('');
+  const [analyticsReloadNonce, setAnalyticsReloadNonce] = useState(0);
   const [attemptReasons, setAttemptReasons] = useState<Record<string, { reason: string; lastActivity: number | null }>>({});
-  const [report, setReport] = useState<EnterpriseReport | null>(null);
+  const [report, setReport] = useState<OverallReport | null>(null);
   const [reportLoading, setReportLoading] = useState(false);
   const [reportFromDate, setReportFromDate] = useState('');
   const [reportToDate, setReportToDate] = useState('');
-  const [dossierBusy, setDossierBusy] = useState(false);
+  const [feedback, setFeedback] = useState<FeedbackRow[]>([]);
+
+  const [busy, setBusy] = useState<BusyKey | null>(null);
+  const [zipProgress, setZipProgress] = useState('');
   const [certBusy, setCertBusy] = useState(false);
   const [certStatus, setCertStatus] = useState<Record<number, string>>({});
-  const [rosterBusy, setRosterBusy] = useState(false);
-  const [batchBusy, setBatchBusy] = useState(false);
-  const [examReportBusy, setExamReportBusy] = useState(false);
-  const [examZipBusy, setExamZipBusy] = useState(false);
-  const [zipProgress, setZipProgress] = useState('');
   const [reportsMenuOpen, setReportsMenuOpen] = useState(false);
   const reportsMenuRef = useRef<HTMLDivElement>(null);
-  const [feedback, setFeedback] = useState<Array<SessionFeedback & {
-    examTitle?: string;
-    studentName?: string;
-    registrationId?: string;
-    batch?: string | null;
-  }>>([]);
+  // In-app messages and questions for this screen (no browser alert / confirm).
+  const [notice, setNotice] = useState<{ tone: 'error' | 'success' | 'info'; text: string } | null>(null);
+  const [confirmAsk, setConfirmAsk] = useState<{ title: string; text: string; action: string; onYes: () => void } | null>(null);
 
   // Only the newest request may write state: a slow response for a previous company (or a previous
   // report date range) must not land on top of the current one.
   const resultsRequestRef = useRef(0);
   const reportRequestRef = useRef(0);
+
+  const examById = useMemo(() => new Map(exams.map(e => [e.id, e])), [exams]);
+  const studentById = useMemo(() => new Map(students.map(s => [s.id, s])), [students]);
+  const tzOf = (examId: string): string => resolveExamTimezone(examById.get(examId)?.timezone);
+  const studentName = (id: string): string => studentById.get(id)?.fullName || id;
+  const examTitle = (id: string): string => examById.get(id)?.title || id;
+
+  // Organisation printed on reports: the students' own company when they all share one.
+  const orgName = useMemo(() => {
+    const names = new Set(students.map(s => (s.company || '').trim()).filter(Boolean));
+    return names.size === 1 ? Array.from(names)[0] : undefined;
+  }, [students]);
+  const reportData: ReportData = useMemo(() => ({ exams, students, results, orgName }), [exams, students, results, orgName]);
 
   const loadResults = async () => {
     const requestId = ++resultsRequestRef.current;
@@ -194,8 +165,7 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
       }
     } catch (e) {
       if (requestId !== resultsRequestRef.current) return;
-      const message = e instanceof Error ? e.message : 'Failed to load results.';
-      setLoadError(message);
+      setLoadError(getApiErrorMessage(e, 'Failed to load results.'));
       console.error('Failed to load results:', e);
     } finally {
       if (requestId === resultsRequestRef.current) setLoading(false);
@@ -217,7 +187,7 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companyScope]);
 
-  const loadEnterpriseReport = async (fromDate = reportFromDate, toDate = reportToDate) => {
+  const loadOverallReport = async (fromDate = reportFromDate, toDate = reportToDate) => {
     const requestId = ++reportRequestRef.current;
     setReportLoading(true);
     try {
@@ -225,12 +195,12 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
       if (fromDate) params.set('from', fromDate);
       if (toDate) params.set('to', toDate);
       const query = params.toString();
-      const data = await apiGet<EnterpriseReport>(`reports.php${query ? `?${query}` : ''}`);
+      const data = await apiGet<OverallReport>(`reports.php${query ? `?${query}` : ''}`);
       if (requestId !== reportRequestRef.current) return;
       setReport(data || null);
     } catch (e) {
       if (requestId !== reportRequestRef.current) return;
-      console.error('Failed to load enterprise report:', e);
+      console.error('Failed to load the overall report:', e);
       setReport(null);
     } finally {
       if (requestId === reportRequestRef.current) setReportLoading(false);
@@ -238,18 +208,32 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
   };
 
   useEffect(() => {
-    loadEnterpriseReport();
+    loadOverallReport();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [companyScope]);
 
-  const handleApplyReportDateFilter = () => {
-    loadEnterpriseReport(reportFromDate, reportToDate);
+  const loadFeedback = async (isCancelled: () => boolean = () => false) => {
+    try {
+      const data = await apiGet<{ feedback: FeedbackRow[] }>('feedback.php?limit=250');
+      if (!isCancelled()) setFeedback(data?.feedback || []);
+    } catch (e) {
+      console.error('Failed to load feedback:', e);
+      if (!isCancelled()) setFeedback([]);
+    }
   };
 
-  const handleClearReportDateFilter = () => {
-    setReportFromDate('');
-    setReportToDate('');
-    loadEnterpriseReport('', '');
+  useEffect(() => {
+    let cancelled = false;
+    loadFeedback(() => cancelled);
+    return () => { cancelled = true; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [companyScope]);
+
+  const handleRefresh = () => {
+    setNotice(null);
+    loadResults();
+    loadOverallReport();
+    loadFeedback();
   };
 
   // Close the reports menu when clicking outside it or pressing Escape.
@@ -270,48 +254,33 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
   }, [reportsMenuOpen]);
 
   useEffect(() => {
-    let cancelled = false;
-    const loadFeedback = async () => {
-      try {
-        const data = await apiGet<{ feedback: Array<SessionFeedback & {
-          examTitle?: string;
-          studentName?: string;
-          registrationId?: string;
-          batch?: string | null;
-        }> }>('feedback.php?limit=250');
-        if (!cancelled) setFeedback(data?.feedback || []);
-      } catch (e) {
-        console.error('Failed to load feedback:', e);
-        if (!cancelled) setFeedback([]);
-      }
-    };
-    loadFeedback();
-    return () => { cancelled = true; };
-  }, [companyScope]);
-
-  useEffect(() => {
     // Switching exams quickly must not let the previous exam's (slower) analytics overwrite these.
     let cancelled = false;
     const loadAnalytics = async () => {
       if (selectedExamId === 'ALL') {
         setAnalytics([]);
         setAnalyticsLoading(false);
+        setAnalyticsError('');
         return;
       }
       setAnalyticsLoading(true);
+      setAnalyticsError('');
       try {
-        const data = await apiGet<{ questions: QuestionAnalytics[] }>(`analytics.php?examId=${encodeURIComponent(selectedExamId)}`);
+        const data = await apiGet<{ questions: QuestionAnalyticsRow[] }>(`analytics.php?examId=${encodeURIComponent(selectedExamId)}`);
         if (!cancelled) setAnalytics(data?.questions || []);
       } catch (e) {
         console.error('Failed to load analytics:', e);
-        if (!cancelled) setAnalytics([]);
+        if (!cancelled) {
+          setAnalytics([]);
+          setAnalyticsError(getApiErrorMessage(e, 'Please check your connection and try again.'));
+        }
       } finally {
         if (!cancelled) setAnalyticsLoading(false);
       }
     };
     loadAnalytics();
     return () => { cancelled = true; };
-  }, [selectedExamId]);
+  }, [selectedExamId, analyticsReloadNonce]);
 
   // Load the plain-language "why no attempt" reasons (from access logs) for the selected exam.
   useEffect(() => {
@@ -337,37 +306,97 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
     return () => { cancelled = true; };
   }, [selectedExamId]);
 
-  const filteredResults = useMemo(() => {
+  // ---- What is on screen ----
+
+  // Every attempt matching the exam / student / search filters. The tiles are worked out from this.
+  const scopedResults = useMemo(() => {
     const term = search.trim().toLowerCase();
-    return results
-      .filter(r => (selectedExamId === 'ALL' ? true : r.examId === selectedExamId))
-      .filter(r => (selectedStudentId === 'ALL' ? true : r.studentId === selectedStudentId))
-      .filter(r => (statusFilter === 'ALL' ? true : r.status === statusFilter))
-      .filter(r => {
-        if (!term) return true;
-        const student = students.find(s => s.id === r.studentId);
-        const exam = exams.find(e => e.id === r.examId);
-        return (
-          (student?.fullName || '').toLowerCase().includes(term) ||
-          (exam?.title || '').toLowerCase().includes(term) ||
-          r.studentId.toLowerCase().includes(term) ||
-          r.examId.toLowerCase().includes(term)
-        );
-      })
-      .sort((a, b) => b.startTime - a.startTime);
-  }, [results, selectedExamId, selectedStudentId, statusFilter, search, students, exams]);
+    return results.filter(r => {
+      if (selectedExamId !== 'ALL' && r.examId !== selectedExamId) return false;
+      if (selectedStudentId !== 'ALL' && r.studentId !== selectedStudentId) return false;
+      if (!term) return true;
+      const student = studentById.get(r.studentId);
+      const exam = examById.get(r.examId);
+      return (
+        (student?.fullName || '').toLowerCase().includes(term)
+        || (student?.registrationId || '').toLowerCase().includes(term)
+        || (student?.email || '').toLowerCase().includes(term)
+        || (exam?.title || '').toLowerCase().includes(term)
+        || r.studentId.toLowerCase().includes(term)
+      );
+    });
+  }, [results, selectedExamId, selectedStudentId, search, studentById, examById]);
+
+  const summary = useMemo(() => summarizeResults(scopedResults), [scopedResults]);
+  const earlierCount = summary.attempts - summary.finals;
+
+  // The table lists each student's result once (their latest attempt) unless earlier attempts are asked for.
+  const tableBase = useMemo(
+    () => (showEarlier ? scopedResults : scopedResults.filter(isFinalAttempt)),
+    [scopedResults, showEarlier],
+  );
+
+  const outcomeCounts = useMemo(() => {
+    const counts: Record<OutcomeFilter, number> = { ALL: tableBase.length, PASS: 0, FAIL: 0, PENDING: 0, TERMINATED: 0 };
+    tableBase.forEach(r => { counts[outcomeOf(r)] += 1; });
+    return counts;
+  }, [tableBase]);
+
+  const filteredResults = useMemo(() => {
+    const rows = outcomeFilter === 'ALL' ? [...tableBase] : tableBase.filter(r => outcomeOf(r) === outcomeFilter);
+    const dir = sort.dir === 'asc' ? 1 : -1;
+    const value = (r: ExamResultRecord): string | number => {
+      switch (sort.key) {
+        case 'student': return (studentById.get(r.studentId)?.fullName || r.studentId).toLowerCase();
+        case 'exam': return (examById.get(r.examId)?.title || r.examId).toLowerCase();
+        case 'result': return OUTCOME_ORDER[outcomeOf(r)];
+        case 'score': return resultPercent(r) ?? -1;
+        case 'violations': return r.violationCount ?? 0;
+        case 'time': return r.endTime && r.startTime ? r.endTime - r.startTime : -1;
+        default: return r.startTime || 0;
+      }
+    };
+    return rows.sort((a, b) => {
+      const va = value(a);
+      const vb = value(b);
+      const cmp = typeof va === 'string' || typeof vb === 'string' ? String(va).localeCompare(String(vb)) : (va as number) - (vb as number);
+      // Newest first breaks ties, so equal rows keep a predictable order.
+      return cmp !== 0 ? cmp * dir : (b.startTime || 0) - (a.startTime || 0);
+    });
+  }, [tableBase, outcomeFilter, sort, studentById, examById]);
 
   // The attempt list, the per-question analytics table and the not-attempted roster all grow with the
   // cohort, so each pages on its own.
-  const resultPaging = usePagination(filteredResults, `${selectedExamId}|${selectedStudentId}|${statusFilter}|${search}`);
+  const resultPaging = usePagination(filteredResults, `${selectedExamId}|${selectedStudentId}|${outcomeFilter}|${showEarlier}|${search}`);
   const analyticsPaging = usePagination(analytics, selectedExamId);
 
-  const selectedResult = useMemo(() => {
-    if (selectedSessionId) {
-      return filteredResults.find(r => r.sessionId === selectedSessionId) || null;
-    }
-    return filteredResults[0] || null;
-  }, [filteredResults, selectedSessionId]);
+  const selectedExam = selectedExamId === 'ALL' ? undefined : examById.get(selectedExamId);
+
+  // Students who were assigned the selected exam (directly or via batch) but have no attempt on record.
+  const notAttempted = useMemo(
+    () => (selectedExam ? examRoster(selectedExam, students, results) : null),
+    [selectedExam, students, results],
+  );
+  const notAttemptedPaging = usePagination(notAttempted?.notAttempted ?? EMPTY_ROSTER, selectedExamId);
+
+  // Plain-language reason a student has no attempt on record (falls back to no-show).
+  const reasonFor = (studentId: string): string => attemptReasons[studentId]?.reason || NO_SHOW_REASON;
+
+  // The attempt open in the side panel. Looked up in ALL results, so an earlier attempt can be opened
+  // from the panel even while the table only lists final results.
+  const selectedResult = useMemo(
+    () => (selectedSessionId === null ? null : results.find(r => r.sessionId === selectedSessionId) || null),
+    [results, selectedSessionId],
+  );
+  const selectedIndex = selectedResult ? filteredResults.findIndex(r => r.sessionId === selectedResult.sessionId) : -1;
+  const siblingAttempts = useMemo(
+    () => (selectedResult
+      ? results
+        .filter(r => r.examId === selectedResult.examId && r.studentId === selectedResult.studentId)
+        .sort((a, b) => (a.startTime || 0) - (b.startTime || 0))
+      : []),
+    [results, selectedResult],
+  );
 
   // Clicking through attempts quickly must not show one attempt's regrade history under another.
   const auditRequestRef = useRef(0);
@@ -377,11 +406,7 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
     try {
       const data = await apiGet<{ audits: ResultAuditLog[] }>(`results.php?audit=1&sessionId=${sessionId}`);
       if (requestId !== auditRequestRef.current) return;
-      if (data?.audits) {
-        setAuditLogs(data.audits);
-      } else {
-        setAuditLogs([]);
-      }
+      setAuditLogs(data?.audits || []);
     } catch (e) {
       if (requestId !== auditRequestRef.current) return;
       console.error('Failed to load audit logs:', e);
@@ -400,1027 +425,260 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
     return draft;
   };
 
+  // Opening another attempt starts clean: no half-typed marks or answer filter carried over.
   useEffect(() => {
-    if (!selectedResult) {
+    setEditMode(false);
+    setGradeNote('');
+    setAnswerFilter('ALL');
+    // A message about something else (an earlier download) does not belong on a newly opened result.
+    if (selectedSessionId !== null) setNotice(null);
+    if (selectedSessionId === null) {
       setAuditLogs([]);
-      setEditMode(false);
       setDraftMarks({});
       return;
     }
-    setEditMode(false);
-    setGradeNote('');
-    setDraftMarks(buildDraftMarks(selectedResult));
-    loadAudit(selectedResult.sessionId);
-  }, [selectedResult]);
+    loadAudit(selectedSessionId);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSessionId]);
 
-  const summary = useMemo(() => {
-    const attempts = filteredResults.length;
-    const finals = filteredResults.filter(
-      r => r.finalMaxScore !== null && r.finalMaxScore !== undefined
-    );
+  // Escape closes the side panel (not while marks are being edited or saved, and not under a dialog).
+  useEffect(() => {
+    if (selectedSessionId === null) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !editMode && !saving && !confirmAsk) setSelectedSessionId(null);
+    };
+    document.addEventListener('keydown', onKey);
+    return () => document.removeEventListener('keydown', onKey);
+  }, [selectedSessionId, editMode, saving, confirmAsk]);
 
-    // const finalGroups = new Map<string, ExamResultRecord>();
-    // filteredResults.forEach(r => {
-    //   const key = `${r.examId}|${r.studentId}`;
-    //   if (!finalGroups.has(key)) finalGroups.set(key, r);
-    // });
+  const closePanel = () => {
+    if (saving) return;
+    setSelectedSessionId(null);
+  };
 
-    // const finals = Array.from(finalGroups.values());
-    const scoredFinals = finals.filter(r => (r.finalMaxScore || 0) > 0);
-    const totalFinalScore = scoredFinals.reduce((sum, r) => sum + (r.finalScore || 0), 0);
-    const totalFinalMax = scoredFinals.reduce((sum, r) => sum + (r.finalMaxScore || 0), 0);
-    const avgPercent = totalFinalMax > 0 ? Math.round((totalFinalScore / totalFinalMax) * 100) : 0;
-    const completed = finals.filter(r => r.finalPercent !== null && r.finalPercent !== undefined).length;
-    const passed = finals.filter(r => r.finalPassed).length;
-    // Pass rate is over attempts that have a verdict. Attempts still awaiting manual grading have no
-    // pass/fail yet and must not count as failures (this matches the Exam Report PDF).
-    const graded = finals.filter(r => r.finalPassed !== null && r.finalPassed !== undefined).length;
-    const passRate = graded > 0 ? Math.round((passed / graded) * 100) : 0;
+  const toggleSort = (key: SortKey) => {
+    setSort(prev => (prev.key === key
+      ? { key, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+      // Names read A-Z first; numbers and dates are most useful largest / newest first.
+      : { key, dir: key === 'student' || key === 'exam' || key === 'result' ? 'asc' : 'desc' }));
+  };
 
-    // Top performer = best PERCENTAGE (raw marks aren't comparable across exams with different
-    // totals), ties broken by raw score. Terminated attempts are recorded as fails, never as the top.
-    const pct = (r: ExamResultRecord) => (r.finalScore || 0) / (r.finalMaxScore || 1);
-    let topResult: ExamResultRecord | null = null;
-    for (const r of scoredFinals) {
-      if (r.status === 'TERMINATED') continue;
-      if (
-        !topResult ||
-        pct(r) > pct(topResult) ||
-        (pct(r) === pct(topResult) && (r.finalScore || 0) > (topResult.finalScore || 0))
-      ) {
-        topResult = r;
-      }
+  const filtersActive = selectedExamId !== 'ALL' || selectedStudentId !== 'ALL' || search.trim() !== '' || outcomeFilter !== 'ALL';
+  const clearFilters = () => {
+    setSelectedExamId('ALL');
+    setSelectedStudentId('ALL');
+    setSearch('');
+    setOutcomeFilter('ALL');
+  };
+
+  // ---- Reports and exports ----
+
+  const POPUP_BLOCKED = 'The report window was blocked. Allow pop-ups for this site (the icon at the end of the address bar), then try again.';
+
+  const run = async (key: BusyKey, work: () => Promise<void>) => {
+    if (busy) return;
+    setBusy(key);
+    setNotice(null);
+    try {
+      await work();
+    } catch (e) {
+      console.error('Report failed:', e);
+      setNotice({ tone: 'error', text: getApiErrorMessage(e, 'The report could not be built. Please try again.') });
+    } finally {
+      setBusy(null);
+      setZipProgress('');
     }
-
-    const completedCount = filteredResults.filter(r => r.status === 'COMPLETED').length;
-    const terminatedCount = filteredResults.filter(r => r.status === 'TERMINATED').length;
-    const violations = filteredResults.reduce((sum, r) => sum + (r.violationCount || 0), 0);
-    const pendingGrade = filteredResults.filter(
-      r => r.status === 'COMPLETED' && (r.finalPassed === null || r.finalPassed === undefined)
-    ).length;
-
-    return { attempts, avgPercent, passRate, completed, topResult, completedCount, terminatedCount, violations, passed, pendingGrade };
-  }, [filteredResults]);
-
-  // Students who were assigned the selected exam (directly or via batch) but have no attempt on record.
-  const notAttempted = useMemo(() => {
-    if (selectedExamId === 'ALL') return null;
-    const exam = exams.find(e => e.id === selectedExamId);
-    if (!exam) return null;
-    const assignedIds = new Set(exam.assignedStudentIds || []);
-    const assignedBatches = new Set((exam.assignedBatchIds || []).map(Number));
-    const hasAssignments = assignedIds.size > 0 || assignedBatches.size > 0;
-    const eligible = students.filter(s =>
-      assignedIds.has(s.id) || s.batches.some(b => assignedBatches.has(b.id))
-    );
-    const attempted = new Set(results.filter(r => r.examId === selectedExamId).map(r => r.studentId));
-    const list = eligible
-      .filter(s => !attempted.has(s.id))
-      .sort((a, b) => a.fullName.localeCompare(b.fullName));
-    return { eligibleCount: eligible.length, attemptedCount: eligible.length - list.length, list, hasAssignments };
-  }, [selectedExamId, exams, students, results]);
-
-  // Declared here rather than beside the other paging hooks: it reads `notAttempted`, which is only
-  // defined above this line.
-  const notAttemptedPaging = usePagination(notAttempted?.list ?? EMPTY_ROSTER, selectedExamId);
-
-  // Plain-language reason a student has no attempt on record (falls back to no-show).
-  const reasonFor = (studentId: string): string =>
-    attemptReasons[studentId]?.reason || 'No-show — never opened the exam';
-
-  const handleExportNotAttendedCsv = () => {
-    if (!notAttempted || selectedExamId === 'ALL') return;
-    const exam = exams.find(e => e.id === selectedExamId);
-    const tz = resolveExamTimezone(exam?.timezone);
-    const rows: string[][] = [
-      ['Name', 'Registration ID', 'Email', 'Batch', 'Face ID Enrolled', 'Reason', 'Last Activity'],
-      ...notAttempted.list.map(s => {
-        const last = attemptReasons[s.id]?.lastActivity;
-        return [
-          s.fullName,
-          s.registrationId,
-          s.email || '',
-          s.batches.map(b => b.name).join(', '),
-          s.enrolled ? 'Yes' : 'No',
-          reasonFor(s.id),
-          last ? formatScheduleShort(last, tz) : '',
-        ];
-      }),
-    ];
-    const safeExam = (exam?.title || 'exam').replace(/[^\w\-]+/g, '_');
-    const stamp = new Date().toISOString().slice(0, 10);
-    downloadCsv(`not_attempted_${safeExam}_${stamp}.csv`, rows);
   };
 
-  const formatScore = (result: ExamResultRecord) => {
-    if (!result.maxScore || result.maxScore <= 0) return '-';
-    return `${result.totalScore || 0} / ${result.maxScore}`;
-  };
-
-  const formatPercent = (result: ExamResultRecord) => {
-    if (!result.maxScore || result.maxScore <= 0) return '-';
-    return `${Math.round(((result.totalScore || 0) / result.maxScore) * 100)}%`;
-  };
-
-  const formatFinalScore = (result: ExamResultRecord) => {
-    if (!result.finalMaxScore || result.finalMaxScore <= 0) return '-';
-    return `${result.finalScore || 0} / ${result.finalMaxScore}`;
-  };
-
-  const formatFinalPercent = (result: ExamResultRecord) => {
-    if (!result.finalMaxScore || result.finalMaxScore <= 0) return '-';
-    return `${Math.round(((result.finalScore || 0) / result.finalMaxScore) * 100)}%`;
-  };
-
-  const getPassBadge = (result: ExamResultRecord) => {
-    if (result.finalPassed === null || result.finalPassed === undefined) {
-      return { label: 'PENDING', tone: 'bg-slate-100 text-slate-600 border-slate-200' };
-    }
-
-    return result.finalPassed
-      ? { label: 'PASS', tone: 'bg-teal-100 text-teal-700 border-teal-200' }
-      : { label: 'FAIL', tone: 'bg-rose-100 text-rose-700 border-rose-200' };
-  };
-
-
-  const formatRate = (value: number) => `${Math.round(value * 100)}%`;
-  const formatSeconds = (value: number) => `${Math.round(value)}s`;
-
-  const csvEscape = (value: string | number | null | undefined) => {
-    if (value === null || value === undefined) return '';
-    const str = neutraliseCsvFormula(String(value));
-    if (/[",\r\n]/.test(str)) {
-      return `"${str.replace(/"/g, '""')}"`;
-    }
-    return str;
-  };
-
-  const downloadCsv = (filename: string, rows: string[][]) => {
-    const csv = rows.map(r => r.map(csvEscape).join(',')).join('\n');
-    // BOM so Excel opens UTF-8 (Arabic / accented names) correctly — same as ExamManager's exports.
-    const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8;' });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = filename;
-    document.body.appendChild(link);
-    link.click();
-    document.body.removeChild(link);
-    URL.revokeObjectURL(url);
-  };
-
-  const escapeHtml = (value: string) => {
-    return value
-      .replace(/&/g, '&amp;')
-      .replace(/</g, '&lt;')
-      .replace(/>/g, '&gt;')
-      .replace(/"/g, '&quot;')
-      .replace(/'/g, '&#39;');
-  };
-
-  const renderReportRows = (rows: string[][]) => rows.map(row => `
-    <tr>${row.map(cell => `<td>${escapeHtml(cell)}</td>`).join('')}</tr>
-  `).join('');
-
-  const handleExportEnterpriseReportPdf = () => {
-    if (!report) return;
-    const generatedAt = new Date(report.generatedAt).toLocaleString();
-    const topExamRows = report.byExam.slice(0, 12).map(item => [
-      item.title,
-      item.status,
-      String(item.attempts),
-      `${item.passRate}%`,
-      `${item.avgPercent}%`,
-      String(item.violations),
-    ]);
-    const batchRows = report.byBatch.slice(0, 16).map(item => [
-      item.name,
-      String(item.students),
-      String(item.attempts),
-      `${item.passRate}%`,
-      `${item.avgPercent}%`,
-      String(item.violations),
-    ]);
-    const studentRows = report.byStudent.slice(0, 20).map(item => [
-      item.name,
-      item.registrationId,
-      item.batch || '-',
-      String(item.attempts),
-      `${item.avgPercent}%`,
-      String(item.violations),
-    ]);
-    const violationRows = report.recentViolations.slice(0, 24).map(item => [
-      new Date(item.timestamp).toLocaleString(),
-      item.type.replace(/_/g, ' '),
-      item.studentName,
-      item.examTitle,
-      item.description,
-    ]);
-    const feedbackRows = feedback.slice(0, 20).map(item => [
-      new Date(item.createdAt).toLocaleString(),
-      item.studentName || item.studentId,
-      item.batch || '-',
-      item.examTitle || item.examId,
-      `${item.rating}/5`,
-      item.comment || '',
-    ]);
-    const maxViolationCount = Math.max(1, ...report.violationsByType.map(v => v.count));
-    const violationBars = report.violationsByType.map(item => `
-      <div class="bar-row">
-        <span>${escapeHtml(item.type.replace(/_/g, ' '))}</span>
-        <div class="bar"><i style="width:${Math.max(4, (item.count / maxViolationCount) * 100)}%"></i></div>
-        <strong>${item.count}</strong>
-      </div>
-    `).join('');
-
-    const html = `
-      <!doctype html>
-      <html>
-        <head>
-          <meta charset="utf-8" />
-          <title>LSC Proctor Enterprise Report</title>
-          <style>
-            body { font-family: Arial, sans-serif; margin: 24px; color: #101828; }
-            h1 { margin: 0; font-size: 22px; }
-            h2 { font-size: 14px; margin: 24px 0 10px; color: #344054; }
-            .brand { display: flex; justify-content: space-between; align-items: start; border-bottom: 3px solid #1a73e8; padding-bottom: 14px; }
-            .brand small { color: #667085; }
-            .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 18px 0; }
-            .metric { border: 1px solid #d8e0ef; border-radius: 8px; padding: 10px; background: #f8faff; }
-            .metric span { display: block; font-size: 9px; text-transform: uppercase; color: #667085; letter-spacing: 1px; }
-            .metric strong { display: block; font-size: 20px; margin-top: 4px; }
-            table { width: 100%; border-collapse: collapse; font-size: 10px; page-break-inside: auto; }
-            th, td { border: 1px solid #d8e0ef; padding: 6px; vertical-align: top; }
-            th { background: #eef2ff; color: #344054; text-transform: uppercase; font-size: 8px; letter-spacing: .08em; }
-            .bar-row { display: grid; grid-template-columns: 130px 1fr 32px; gap: 8px; align-items: center; font-size: 10px; margin: 7px 0; }
-            .bar { height: 8px; border-radius: 999px; background: #edf1f8; overflow: hidden; }
-            .bar i { display: block; height: 100%; border-radius: inherit; background: #1a73e8; }
-            .risk-high { color: #b42318; font-weight: 700; }
-            @media print { body { margin: 14mm; } }
-          </style>
-        </head>
-        <body>
-          <div class="brand">
-            <div>
-              <h1>LSC Proctor Enterprise Report</h1>
-              <small>Generated ${escapeHtml(generatedAt)}</small>
-            </div>
-            <strong>LSC</strong>
-          </div>
-          <div class="grid">
-            <div class="metric"><span>Exams</span><strong>${report.summary.exams}</strong></div>
-            <div class="metric"><span>Students</span><strong>${report.summary.students}</strong></div>
-            <div class="metric"><span>Pass Rate</span><strong>${report.summary.passRate}%</strong></div>
-            <div class="metric"><span>Violations</span><strong class="${report.summary.violations > 0 ? 'risk-high' : ''}">${report.summary.violations}</strong></div>
-            <div class="metric"><span>Sessions</span><strong>${report.summary.sessions}</strong></div>
-            <div class="metric"><span>Completed</span><strong>${report.summary.completed}</strong></div>
-            <div class="metric"><span>Terminated</span><strong>${report.summary.terminated}</strong></div>
-            <div class="metric"><span>Average Score</span><strong>${report.summary.avgPercent}%</strong></div>
-          </div>
-          <h2>Violation Distribution</h2>
-          ${violationBars || '<p>No violations recorded.</p>'}
-          <h2>Exam-wise Report</h2>
-          <table><thead><tr><th>Exam</th><th>Status</th><th>Attempts</th><th>Pass Rate</th><th>Avg Score</th><th>Violations</th></tr></thead><tbody>${renderReportRows(topExamRows)}</tbody></table>
-          <h2>Batch-wise Report</h2>
-          <table><thead><tr><th>Batch</th><th>Students</th><th>Attempts</th><th>Pass Rate</th><th>Avg Score</th><th>Violations</th></tr></thead><tbody>${renderReportRows(batchRows)}</tbody></table>
-          <h2>Student-wise Risk Snapshot</h2>
-          <table><thead><tr><th>Student</th><th>Registration</th><th>Batch</th><th>Attempts</th><th>Avg Score</th><th>Violations</th></tr></thead><tbody>${renderReportRows(studentRows)}</tbody></table>
-          <h2>Recent Violation Log</h2>
-          <table><thead><tr><th>Time</th><th>Type</th><th>Student</th><th>Exam</th><th>Description</th></tr></thead><tbody>${renderReportRows(violationRows)}</tbody></table>
-          <h2>Student Feedback</h2>
-          <table><thead><tr><th>Time</th><th>Student</th><th>Batch</th><th>Exam</th><th>Rating</th><th>Comment</th></tr></thead><tbody>${renderReportRows(feedbackRows)}</tbody></table>
-        </body>
-      </html>
-    `;
-
-    // Shared opener (defined below; runs at click time): tells the admin to allow pop-ups instead of
-    // silently doing nothing when the browser blocks the report window.
-    openPrintWindow(html);
-  };
-
-  // ---- Detailed student reports (dossier + roster) ----
-
-  type DossierViolation = {
-    id: number | string;
-    sessionId?: number | null;
-    examId?: string;
-    studentId?: string;
-    timestamp: number;
-    type: string;
-    category?: string | null;
-    confidence?: number | null;
-    description?: string;
-    snapshot?: string | null;
-    metadata?: Record<string, any> | null;
-    /** Set once grouped: how long the incident lasted and how many raw events it produced. */
-    episodeCount?: number;
-    episodeMs?: number;
-  };
-
-  // The dossier is evidence that goes to a candidate or a client, so it must report INCIDENTS, not
-  // detector pings: a 19-minute webcam failure belongs in the report once, with its duration — not
-  // as 112 identical "No face detected" lines that drown out the events that matter.
-  const asIncidents = (raw: DossierViolation[]): DossierViolation[] =>
-    groupViolationEpisodes(raw).map(ep => ({
-      ...ep.first,
-      description: ep.description || ep.first.description,
-      snapshot: ep.snapshot ?? ep.first.snapshot,
-      episodeCount: ep.count,
-      episodeMs: ep.durationMs,
-    }));
-
-  // Severity weights for an at-a-glance integrity score (100 = clean).
-  const VIOLATION_WEIGHTS: Record<string, number> = {
-    IDENTITY_CHANGE: 16,
-    PHONE_DETECTED: 14,
-    MULTIPLE_FACES: 12,
-    ANOMALY_OBJECT: 8,
-    FULLSCREEN_EXIT: 6,
-    TAB_SWITCH: 6,
-    COPY_PASTE: 6,
-    NO_FACE: 5,
-    LOCATION_CHANGE: 5,
-    AUDIO_DETECTED: 3,
-    GAZE_AWAY: 2,
-    SUSPICIOUS_BEHAVIOR: 10, // AI-confirmed behaviour pattern — stronger than any single glance
-  };
-
-  const computeIntegrityScore = (vios: Array<{ type: string }>): number => {
-    let score = 100;
-    vios.forEach(v => { score -= (VIOLATION_WEIGHTS[v.type] ?? 4); });
-    return Math.max(0, Math.min(100, Math.round(score)));
-  };
-
-  const resultPercentValue = (r: ExamResultRecord): number | null => {
-    if (r.finalMaxScore && r.finalMaxScore > 0) return Math.round(((r.finalScore || 0) / r.finalMaxScore) * 100);
-    if (r.maxScore && r.maxScore > 0) return Math.round(((r.totalScore || 0) / r.maxScore) * 100);
-    return null;
-  };
-
-  const integrityTone = (score: number): string =>
-    score >= 80 ? '#067647' : score >= 55 ? '#b54708' : '#b42318';
-
-  const openPrintWindow = (html: string) => {
-    const win = window.open('', '_blank');
-    if (!win) {
-      alert('The report could not open. Please allow pop-ups for this site and try again.');
+  // Excel, not CSV: Excel read a CSV score such as "11/60" as the date "Nov-60" (see xlsxExport.ts).
+  const handleExportResultsXlsx = async () => {
+    setReportsMenuOpen(false);
+    if (filteredResults.length === 0) {
+      setNotice({ tone: 'info', text: 'There are no results in the table to export. Change the filters and try again.' });
       return;
     }
-    win.document.open();
-    win.document.write(html);
-    win.document.close();
-    win.focus();
-    win.print();
-  };
-
-  const DOSSIER_STYLE = `
-    body { font-family: Arial, sans-serif; margin: 24px; color: #101828; }
-    h1 { margin: 0; font-size: 22px; }
-    h2 { font-size: 14px; margin: 22px 0 10px; color: #344054; }
-    .brand { display: flex; justify-content: space-between; align-items: start; border-bottom: 3px solid #1a73e8; padding-bottom: 14px; }
-    .sub { color: #667085; font-size: 12px; margin-top: 4px; }
-    .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin: 18px 0; }
-    .metric { border: 1px solid #d8e0ef; border-radius: 8px; padding: 10px; background: #f8faff; }
-    .metric span { display: block; font-size: 9px; text-transform: uppercase; color: #667085; letter-spacing: 1px; }
-    .metric strong { display: block; font-size: 20px; margin-top: 4px; }
-    table { width: 100%; border-collapse: collapse; font-size: 10px; page-break-inside: auto; }
-    th, td { border: 1px solid #d8e0ef; padding: 6px; vertical-align: top; }
-    th { background: #eef2ff; color: #344054; text-transform: uppercase; font-size: 8px; letter-spacing: .08em; }
-    .bar-row { display: grid; grid-template-columns: 150px 1fr 32px; gap: 8px; align-items: center; font-size: 10px; margin: 7px 0; }
-    .bar { height: 8px; border-radius: 999px; background: #edf1f8; overflow: hidden; }
-    .bar i { display: block; height: 100%; background: #1a73e8; }
-    .snap { width: 96px; height: 72px; object-fit: cover; border-radius: 4px; border: 1px solid #d8e0ef; }
-    .muted { color: #98a2b3; }
-    .risk { color: #b42318; font-weight: 700; }
-    .pill { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 700; color: #fff; }
-    .dossier { page-break-after: always; }
-    .dossier:last-child { page-break-after: auto; }
-    @media print { body { margin: 12mm; } tr { page-break-inside: avoid; } }
-  `;
-
-  const wrapPrintDocument = (title: string, body: string): string => `
-    <!doctype html>
-    <html>
-      <head><meta charset="utf-8" /><title>${escapeHtml(title)}</title><style>${DOSSIER_STYLE}</style></head>
-      <body>${body}</body>
-    </html>`;
-
-  const fetchStudentViolations = async (studentId: string): Promise<DossierViolation[]> => {
     try {
-      const data = await apiGet<{ violations: DossierViolation[] }>(
-        `violations.php?studentId=${encodeURIComponent(studentId)}&limit=2000`
-      );
-      return asIncidents(Array.isArray(data?.violations) ? data.violations : []);
+      await downloadXlsx(`results_${fileStamp()}.xlsx`, [resultsSheet(filteredResults, students, exams)]);
     } catch {
-      return [];
+      setNotice({ tone: 'error', text: 'Could not create the Excel file. Please try again.' });
     }
   };
 
-  const fetchAllViolations = async (): Promise<DossierViolation[]> => {
-    try {
-      const data = await apiGet<{ violations: DossierViolation[] }>('violations.php?limit=2000');
-      return asIncidents(Array.isArray(data?.violations) ? data.violations : []);
-    } catch {
-      return [];
-    }
-  };
-
-  // Builds one student's <div class="dossier"> body — reused by single and batch exports.
-  const buildDossierSection = (targetId: string, viosInput: DossierViolation[], timelineCap: number): string => {
-    const student = students.find(s => s.id === targetId);
-    const vios = [...viosInput].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-    const studentResults = results
-      .filter(r => r.studentId === targetId)
-      .sort((a, b) => (a.startTime || 0) - (b.startTime || 0));
-
-    const percents = studentResults.map(resultPercentValue).filter((x): x is number => x !== null);
-    const avgPercent = percents.length ? Math.round(percents.reduce((a, b) => a + b, 0) / percents.length) : null;
-    const passedCount = studentResults.filter(r => r.finalPassed).length;
-    const terminatedCount = studentResults.filter(r => r.status === 'TERMINATED').length;
-    const integrity = computeIntegrityScore(vios);
-
-    const typeCounts = new Map<string, number>();
-    vios.forEach(v => typeCounts.set(v.type, (typeCounts.get(v.type) || 0) + 1));
-    const distRows = Array.from(typeCounts.entries())
-      .sort((a, b) => b[1] - a[1])
-      .map(([type, count]) => `
-        <div class="bar-row">
-          <span>${escapeHtml(type.replace(/_/g, ' '))}</span>
-          <div class="bar"><i style="width:${Math.max(6, (count / Math.max(1, vios.length)) * 100)}%"></i></div>
-          <strong>${count}</strong>
-        </div>`).join('');
-
-    const attemptRows = studentResults.map(r => {
-      const exam = exams.find(e => e.id === r.examId);
-      return `
-        <tr>
-          <td>${escapeHtml(exam?.title || r.examId)}</td>
-          <td>${r.attemptIndex || 1}${r.attemptCount ? `/${r.attemptCount}` : ''}</td>
-          <td>${escapeHtml(r.status)}</td>
-          <td>${escapeHtml(formatFinalScore(r))}</td>
-          <td>${escapeHtml(formatFinalPercent(r))}</td>
-          <td>${r.finalPassed === null || r.finalPassed === undefined ? '-' : (r.finalPassed ? 'PASS' : 'FAIL')}</td>
-          <td>${escapeHtml(formatScheduleShort(r.startTime, resolveExamTimezone(exam?.timezone)))}</td>
-        </tr>`;
-    }).join('');
-
-    const timelineRows = vios.slice(0, timelineCap).map(v => {
-      const exam = exams.find(e => e.id === v.examId);
-      const conf = v.confidence !== null && v.confidence !== undefined ? `${Math.round(Number(v.confidence) * 100)}%` : '-';
-      const img = v.snapshot
-        ? `<img class="snap" src="${escapeHtml(String(v.snapshot))}" alt="snapshot" />`
-        : '<span class="muted">—</span>';
-      // A sustained incident is reported once, with how long it went on for.
-      const span = (v.episodeCount ?? 1) > 1 && (v.episodeMs ?? 0) >= 1000
-        ? ` <span class="muted">(continuous ${escapeHtml(formatEpisodeDuration(v.episodeMs || 0))}, ${v.episodeCount}×)</span>`
-        : '';
-      return `
-        <tr>
-          <td>${escapeHtml(new Date(v.timestamp).toLocaleString())}</td>
-          <td>${escapeHtml(v.type.replace(/_/g, ' '))}${span}</td>
-          <td>${escapeHtml(exam?.title || v.examId || '-')}</td>
-          <td>${conf}</td>
-          <td>${escapeHtml(v.description || '')}</td>
-          <td>${img}</td>
-        </tr>`;
-    }).join('');
-
-    const enrolledLabel = student?.enrolled
-      ? `Enrolled${student?.enrolledAt ? ` (${escapeHtml(String(student.enrolledAt))})` : ''}`
-      : 'Not enrolled';
-
-    return `
-      <div class="dossier">
-        <div class="brand">
-          <div>
-            <h1>Student Proctoring Dossier</h1>
-            <div class="sub">${escapeHtml(student?.fullName || targetId)} &middot; ${escapeHtml(student?.registrationId || '')} &middot; ${escapeHtml(student?.email || '')}</div>
-            <div class="sub">Batch: ${escapeHtml(student?.batches?.map(b => b.name).join(', ') || '-')} &middot; Face ID: ${enrolledLabel} &middot; Generated ${escapeHtml(new Date().toLocaleString())}</div>
-          </div>
-          <strong>LSC</strong>
-        </div>
-        <div class="grid">
-          <div class="metric"><span>Exams Attempted</span><strong>${studentResults.length}</strong></div>
-          <div class="metric"><span>Passed</span><strong>${passedCount}/${studentResults.length}</strong></div>
-          <div class="metric"><span>Average Score</span><strong>${avgPercent === null ? '-' : `${avgPercent}%`}</strong></div>
-          <div class="metric"><span>Terminated</span><strong>${terminatedCount}</strong></div>
-          <div class="metric"><span>Total Violations</span><strong>${vios.length}</strong></div>
-          <div class="metric"><span>Integrity Score</span><strong><span class="pill" style="background:${integrityTone(integrity)}">${integrity}/100</span></strong></div>
-        </div>
-        <h2>Exam Attempts</h2>
-        <table><thead><tr><th>Exam</th><th>Attempt</th><th>Status</th><th>Score</th><th>Percent</th><th>Result</th><th>Started</th></tr></thead>
-          <tbody>${attemptRows || '<tr><td colspan="7">No attempts recorded.</td></tr>'}</tbody></table>
-        <h2>Violation Distribution</h2>
-        ${distRows || '<p class="muted">No violations recorded for this student.</p>'}
-        <h2>Integrity Timeline ${vios.length > timelineCap ? `(latest ${timelineCap} of ${vios.length})` : ''}</h2>
-        <table><thead><tr><th>Time</th><th>Type</th><th>Exam</th><th>Confidence</th><th>Description</th><th>Snapshot</th></tr></thead>
-          <tbody>${timelineRows || '<tr><td colspan="6">No violations recorded.</td></tr>'}</tbody></table>
-      </div>`;
-  };
-
-  const handleExportStudentDossier = async (studentIdArg?: string) => {
+  // Attendance for the selected exam: every assigned candidate, Appeared or Not Appeared.
+  const handleExportAttendanceXlsx = async () => {
     setReportsMenuOpen(false);
+    if (!selectedExam) return;
+    const rows = attendanceRows(selectedExam, students, results);
+    if (rows.length === 0) {
+      setNotice({ tone: 'info', text: 'No candidates are assigned to this exam and nobody has attempted it yet.' });
+      return;
+    }
+    try {
+      await downloadXlsx(`attendance_${safeFileName(selectedExam.title, 'exam')}_${fileStamp()}.xlsx`, [attendanceSheet([selectedExam], rows)]);
+    } catch {
+      setNotice({ tone: 'error', text: 'Could not create the Excel file. Please try again.' });
+    }
+  };
+
+  // One workbook: Dashboard (exam statistics), Results and Attendance — for the selected exam, or
+  // for every exam when the filter is on All. Other filters (batch, status, search) do not apply.
+  const handleExportExamWorkbook = async () => {
+    setReportsMenuOpen(false);
+    const scope = selectedExam ? [selectedExam] : exams;
+    if (scope.length === 0) {
+      setNotice({ tone: 'info', text: 'There are no exams to report on yet.' });
+      return;
+    }
+    try {
+      const name = scope.length === 1 ? safeFileName(scope[0].title, 'exam') : 'all_exams';
+      await downloadXlsx(`exam_report_${name}_${fileStamp()}.xlsx`, examWorkbookSheets(scope, students, results));
+    } catch {
+      setNotice({ tone: 'error', text: 'Could not create the Excel file. Please try again.' });
+    }
+  };
+
+  const handleExportNotAttemptedCsv = () => {
+    setReportsMenuOpen(false);
+    if (!notAttempted || !selectedExam || notAttempted.notAttempted.length === 0) return;
+    downloadCsv(
+      `not_attempted_${safeFileName(selectedExam.title, 'exam')}_${fileStamp()}.csv`,
+      notAttemptedCsvRows(notAttempted.notAttempted, attemptReasons, resolveExamTimezone(selectedExam.timezone), NO_SHOW_REASON),
+    );
+  };
+
+  const handleExportAnswerSheetCsv = () => {
+    if (!selectedResult) return;
+    downloadCsv(
+      `answer_sheet_${safeFileName(examTitle(selectedResult.examId), 'exam')}_${safeFileName(studentName(selectedResult.studentId), 'student')}.csv`,
+      answerSheetCsvRows(reportData, selectedResult),
+    );
+  };
+
+  const handleExportAnswerSheetPdf = () => {
+    if (!selectedResult) return;
+    const win = openReportWindow('Answer Sheet');
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
+    }
+    win.show(buildAnswerSheetHtml(reportData, selectedResult));
+  };
+
+  const handleExportStudentDossier = (studentIdArg?: string) => {
+    setReportsMenuOpen(false);
+    if (busy) return;
     const targetId = studentIdArg || (selectedStudentId !== 'ALL' ? selectedStudentId : '');
     if (!targetId) {
-      alert('Select a specific student in the Student filter to generate a dossier.');
+      setNotice({ tone: 'info', text: 'Choose a student in the Student filter first, then open the dossier.' });
       return;
     }
-    const student = students.find(s => s.id === targetId);
-    setDossierBusy(true);
-    try {
-      const vios = await fetchStudentViolations(targetId);
-      const section = buildDossierSection(targetId, vios, 150);
-      openPrintWindow(wrapPrintDocument(`Student Dossier - ${student?.fullName || targetId}`, section));
-    } finally {
-      setDossierBusy(false);
+    // The window is opened at the click; the data loads afterwards (see openReportWindow).
+    const win = openReportWindow(`Student Dossier - ${studentName(targetId)}`);
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
     }
+    run('dossier', async () => {
+      try {
+        const incidents = (await fetchIncidents({ studentId: targetId })).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        await loadSnapshots(incidents.slice(0, 150));
+        win.show(wrapPrintDocument(`Student Dossier - ${studentName(targetId)}`, buildDossierSection(reportData, targetId, incidents, 150)));
+      } catch (e) {
+        win.close();
+        throw e;
+      }
+    });
   };
 
-  // Certification is on-demand only — this is the one place that ever calls ISSUE_NOW. The
-  // button that triggers it is only rendered when the exam's certificateEnabled toggle is on and
-  // the result has finally passed (see the render below); the server re-checks both anyway.
-  const handleIssueCertificate = async (sessionId: number) => {
-    setCertBusy(true);
-    try {
-      const res = await apiPost<{ ok: boolean; status: string }>('certificates.php', { action: 'ISSUE_NOW', sessionId });
-      setCertStatus(prev => ({ ...prev, [sessionId]: res?.status || 'ISSUED' }));
-    } catch (e: any) {
-      alert(e?.message || 'Could not issue certificate.');
-    } finally {
-      setCertBusy(false);
+  const buildBatchDossiers = (targetIds: string[]) => {
+    if (busy) return;
+    const win = openReportWindow(`Student Dossiers (${targetIds.length} students)`);
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
     }
+    run('batch', async () => {
+      try {
+        const all = await fetchIncidents();
+        const byStudent = new Map<string, ReportViolation[]>();
+        all.forEach(v => {
+          if (!v.studentId) return;
+          const list = byStudent.get(v.studentId) || [];
+          list.push(v);
+          byStudent.set(v.studentId, list);
+        });
+        // Each student's timeline is capped in a combined document to keep it manageable.
+        const CAP = 24;
+        const shown: ReportViolation[] = [];
+        targetIds.forEach(id => {
+          const list = (byStudent.get(id) || []).sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          byStudent.set(id, list);
+          shown.push(...list.slice(0, CAP));
+        });
+        await loadSnapshots(shown);
+        const sections = targetIds.map(id => buildDossierSection(reportData, id, byStudent.get(id) || [], CAP)).join('');
+        win.show(wrapPrintDocument(`Student Dossiers (${targetIds.length} students)`, sections));
+      } catch (e) {
+        win.close();
+        throw e;
+      }
+    });
   };
 
-  const handleExportBatchDossiers = async () => {
+  const handleExportBatchDossiers = () => {
     setReportsMenuOpen(false);
-    // Target the students currently in view (respects the exam / status / search filters).
+    // The students currently in the table (respects every filter), in the table's order.
     const targetIds = Array.from(new Set<string>(filteredResults.map(r => r.studentId)));
     if (targetIds.length === 0) {
-      alert('No students match the current filters. Adjust the filters and try again.');
+      setNotice({ tone: 'info', text: 'No students match the current filters. Change the filters and try again.' });
       return;
     }
-    if (targetIds.length > 60 && !confirm(`Build dossiers for ${targetIds.length} students in one document? This may be large.`)) {
-      return;
-    }
-    setBatchBusy(true);
-    try {
-      const allVios = await fetchAllViolations();
-      const byStudent = new Map<string, DossierViolation[]>();
-      allVios.forEach(v => {
-        if (!v.studentId) return;
-        const list = byStudent.get(v.studentId) || [];
-        list.push(v);
-        byStudent.set(v.studentId, list);
+    if (targetIds.length > 60) {
+      setConfirmAsk({
+        title: 'Build a large document?',
+        text: `This puts the dossiers of ${targetIds.length} students into one document. It can take a while and the file will be large. Filtering by exam or batch first gives a smaller one.`,
+        action: `Build ${targetIds.length} dossiers`,
+        onYes: () => buildBatchDossiers(targetIds),
       });
-      // Cap each student's timeline in a combined document to keep the output manageable.
-      const sections = targetIds.map(id => buildDossierSection(id, byStudent.get(id) || [], 24)).join('');
-      openPrintWindow(wrapPrintDocument(`Batch Dossiers (${targetIds.length} students)`, sections));
-    } finally {
-      setBatchBusy(false);
+      return;
     }
+    buildBatchDossiers(targetIds);
   };
 
-  const fetchExamViolations = async (examId: string): Promise<DossierViolation[]> => {
-    try {
-      const data = await apiGet<{ violations: DossierViolation[] }>(
-        `violations.php?examId=${encodeURIComponent(examId)}&limit=2000`
-      );
-      // Incidents, not raw detector pings — same as the dossier and the Results list's violation
-      // counts, so the Exam Report / ZIP don't report one 19-minute webcam failure as 112 violations.
-      return asIncidents(Array.isArray(data?.violations) ? data.violations : []);
-    } catch {
-      return [];
-    }
-  };
-
-  // Comprehensive single-exam report: results, analytics, violations and feedback for ONE exam.
-  // This is the "everything about this exam" PDF the team asked for.
-  const handleExportExamReport = async () => {
+  const handleExportExamReport = () => {
     setReportsMenuOpen(false);
-    if (selectedExamId === 'ALL') {
-      alert('Select a specific exam in the Exam filter to generate its report.');
+    if (!selectedExam) {
+      setNotice({ tone: 'info', text: 'Choose an exam in the Exam filter first, then open its report.' });
       return;
     }
-    const exam = exams.find(e => e.id === selectedExamId);
-    setExamReportBusy(true);
-    try {
-      const [vios, freshAnalytics] = await Promise.all([
-        fetchExamViolations(selectedExamId),
-        analytics.length > 0
-          ? Promise.resolve(analytics)
-          : apiGet<{ questions: QuestionAnalytics[] }>(`analytics.php?examId=${encodeURIComponent(selectedExamId)}`)
-              .then(d => d?.questions || []).catch(() => [] as QuestionAnalytics[]),
-      ]);
-
-      const examResults = results
-        .filter(r => r.examId === selectedExamId)
-        .sort((a, b) => (b.startTime || 0) - (a.startTime || 0));
-      const examFeedback = feedback.filter(f => f.examId === selectedExamId);
-
-      // ---- Summary metrics ----
-      const attempts = examResults.length;
-      const completed = examResults.filter(r => r.status === 'COMPLETED').length;
-      const terminated = examResults.filter(r => r.status === 'TERMINATED').length;
-      const passed = examResults.filter(r => r.finalPassed).length;
-      const graded = examResults.filter(r => r.finalPassed !== null && r.finalPassed !== undefined).length;
-      const passRate = graded > 0 ? Math.round((passed / graded) * 100) : 0;
-      const percents = examResults.map(resultPercentValue).filter((x): x is number => x !== null);
-      const avgPercent = percents.length ? Math.round(percents.reduce((a, b) => a + b, 0) / percents.length) : 0;
-      const ratings = examFeedback.map(f => Number(f.rating)).filter(n => Number.isFinite(n) && n > 0);
-      const avgRating = ratings.length ? (ratings.reduce((a, b) => a + b, 0) / ratings.length).toFixed(1) : '-';
-
-      // ---- Per-student violations grouped (count + types for an accurate integrity score) ----
-      const vioByStudent = new Map<string, number>();
-      const vioTypesByStudent = new Map<string, Array<{ type: string }>>();
-      vios.forEach(v => {
-        if (!v.studentId) return;
-        vioByStudent.set(v.studentId, (vioByStudent.get(v.studentId) || 0) + 1);
-        const list = vioTypesByStudent.get(v.studentId) || [];
-        list.push({ type: v.type });
-        vioTypesByStudent.set(v.studentId, list);
-      });
-
-      // ---- Violation distribution ----
-      const typeCounts = new Map<string, number>();
-      vios.forEach(v => typeCounts.set(v.type, (typeCounts.get(v.type) || 0) + 1));
-      const distRows = Array.from(typeCounts.entries()).sort((a, b) => b[1] - a[1]).map(([type, count]) => `
-        <div class="bar-row">
-          <span>${escapeHtml(type.replace(/_/g, ' '))}</span>
-          <div class="bar"><i style="width:${Math.max(6, (count / Math.max(1, vios.length)) * 100)}%"></i></div>
-          <strong>${count}</strong>
-        </div>`).join('');
-
-      // ---- Results table ----
-      const resultRows = examResults.map(r => {
-        const student = students.find(s => s.id === r.studentId);
-        const vio = vioByStudent.get(r.studentId) || 0;
-        const integrity = computeIntegrityScore(vioTypesByStudent.get(r.studentId) || []);
-        return `
-          <tr>
-            <td>${escapeHtml(student?.fullName || r.studentId)}</td>
-            <td>${escapeHtml(student?.registrationId || '')}</td>
-            <td>${escapeHtml(student?.batches?.map(b => b.name).join(', ') || '-')}</td>
-            <td>${escapeHtml(r.status)}</td>
-            <td>${escapeHtml(formatFinalScore(r))}</td>
-            <td>${escapeHtml(formatFinalPercent(r))}</td>
-            <td>${r.finalPassed === null || r.finalPassed === undefined ? '-' : (r.finalPassed ? 'PASS' : 'FAIL')}</td>
-            <td style="text-align:center" class="${vio > 0 ? 'risk' : ''}">${vio}</td>
-            <td style="text-align:center">${integrity}</td>
-          </tr>`;
-      }).join('');
-
-      // ---- Question analytics table ----
-      const analyticsRows = freshAnalytics.map((q, idx) => `
-        <tr>
-          <td>${idx + 1}</td>
-          <td>${escapeHtml(q.questionText)}</td>
-          <td>${escapeHtml(q.questionType)}</td>
-          <td style="text-align:center">${q.attempts}</td>
-          <td style="text-align:center">${formatRate(q.correctRate)}</td>
-          <td style="text-align:center">${formatRate(q.difficulty)}</td>
-          <td style="text-align:center">${formatSeconds(q.avgTimeSec)}</td>
-        </tr>`).join('');
-
-      // ---- Recent violation log (with snapshots) ----
-      const violationRows = [...vios].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 60).map(v => {
-        const student = students.find(s => s.id === v.studentId);
-        const conf = v.confidence !== null && v.confidence !== undefined ? `${Math.round(Number(v.confidence) * 100)}%` : '-';
-        const img = v.snapshot ? `<img class="snap" src="${escapeHtml(String(v.snapshot))}" alt="snapshot" />` : '<span class="muted">—</span>';
-        const span = (v.episodeCount ?? 1) > 1 && (v.episodeMs ?? 0) >= 1000
-          ? ` <span class="muted">(continuous ${escapeHtml(formatEpisodeDuration(v.episodeMs || 0))}, ${v.episodeCount}×)</span>`
-          : '';
-        return `
-          <tr>
-            <td>${escapeHtml(new Date(v.timestamp).toLocaleString())}</td>
-            <td>${escapeHtml(student?.fullName || v.studentId || '-')}</td>
-            <td>${escapeHtml(v.type.replace(/_/g, ' '))}${span}</td>
-            <td>${conf}</td>
-            <td>${escapeHtml(v.description || '')}</td>
-            <td>${img}</td>
-          </tr>`;
-      }).join('');
-
-      // ---- Feedback table ----
-      const feedbackRows = examFeedback.map(f => {
-        const student = students.find(s => s.id === f.studentId);
-        return `
-          <tr>
-            <td>${escapeHtml(new Date(f.createdAt).toLocaleString())}</td>
-            <td>${escapeHtml(student?.fullName || f.studentId)}</td>
-            <td style="text-align:center">${f.rating}/5</td>
-            <td style="text-align:center">${f.clarityRating ?? '-'}${f.clarityRating ? '/5' : ''}</td>
-            <td style="text-align:center">${f.platformRating ?? '-'}${f.platformRating ? '/5' : ''}</td>
-            <td>${escapeHtml(f.comment || '')}</td>
-          </tr>`;
-      }).join('');
-
-      const body = `
-        <div class="brand">
-          <div>
-            <h1>Exam Report</h1>
-            <div class="sub">${escapeHtml(exam?.title || selectedExamId)} &middot; ${escapeHtml(exam?.status || '')} &middot; Generated ${escapeHtml(new Date().toLocaleString())}</div>
-          </div>
-          <strong>LSC</strong>
-        </div>
-        <div class="grid">
-          <div class="metric"><span>Attempts</span><strong>${attempts}</strong></div>
-          <div class="metric"><span>Completed</span><strong>${completed}</strong></div>
-          <div class="metric"><span>Terminated</span><strong class="${terminated > 0 ? 'risk' : ''}">${terminated}</strong></div>
-          <div class="metric"><span>Pass Rate</span><strong>${passRate}%</strong></div>
-          <div class="metric"><span>Average Score</span><strong>${avgPercent}%</strong></div>
-          <div class="metric"><span>Total Violations</span><strong class="${vios.length > 0 ? 'risk' : ''}">${vios.length}</strong></div>
-          <div class="metric"><span>Feedback</span><strong>${examFeedback.length}</strong></div>
-          <div class="metric"><span>Avg Rating</span><strong>${avgRating === '-' ? '-' : `${avgRating}/5`}</strong></div>
-        </div>
-
-        <h2>Student Results</h2>
-        <table>
-          <thead><tr><th>Student</th><th>Registration</th><th>Batch</th><th>Status</th><th>Score</th><th>Percent</th><th>Result</th><th>Violations</th><th>Integrity</th></tr></thead>
-          <tbody>${resultRows || '<tr><td colspan="9">No attempts recorded for this exam.</td></tr>'}</tbody>
-        </table>
-
-        <h2>Question Analytics</h2>
-        <table>
-          <thead><tr><th>#</th><th>Question</th><th>Type</th><th>Attempts</th><th>Correct Rate</th><th>Difficulty</th><th>Avg Time</th></tr></thead>
-          <tbody>${analyticsRows || '<tr><td colspan="7" class="muted">No analytics available.</td></tr>'}</tbody>
-        </table>
-
-        <h2>Violation Distribution</h2>
-        ${distRows || '<p class="muted">No violations recorded for this exam.</p>'}
-
-        <h2>Violation Log ${vios.length > 60 ? '(latest 60)' : ''}</h2>
-        <table>
-          <thead><tr><th>Time</th><th>Student</th><th>Type</th><th>Confidence</th><th>Description</th><th>Snapshot</th></tr></thead>
-          <tbody>${violationRows || '<tr><td colspan="6" class="muted">No violations recorded.</td></tr>'}</tbody>
-        </table>
-
-        <h2>Student Feedback</h2>
-        <table>
-          <thead><tr><th>Time</th><th>Student</th><th>Overall</th><th>Clarity</th><th>Platform</th><th>Comment</th></tr></thead>
-          <tbody>${feedbackRows || '<tr><td colspan="6" class="muted">No feedback submitted.</td></tr>'}</tbody>
-        </table>`;
-
-      openPrintWindow(wrapPrintDocument(`Exam Report - ${exam?.title || selectedExamId}`, body));
-    } finally {
-      setExamReportBusy(false);
+    if (busy) return;
+    const exam = selectedExam;
+    const win = openReportWindow(`Exam Report - ${exam.title}`);
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
     }
-  };
-
-  // ---- Per-student detailed PDF for the selected exam, bundled into one ZIP ----
-
-  const PDF_PRIMARY: [number, number, number] = [26, 115, 232];
-  const PDF_INK: [number, number, number] = [16, 24, 40];
-  const PDF_MUTED: [number, number, number] = [102, 112, 133];
-
-  const answerDisplay = (a: ExamResultRecord['answers'][number]) => formatResultAnswer(a);
-
-  // Builds one student's detailed exam report onto a jsPDF document.
-  const buildStudentExamPdf = (
-    doc: any,
-    autoTable: any,
-    studentId: string,
-    exam: Exam | undefined,
-    vios: DossierViolation[],
-    tz: string,
-  ) => {
-    const student = students.find(s => s.id === studentId);
-    const studentResults = results
-      .filter(r => r.examId === exam?.id && r.studentId === studentId)
-      .sort((a, b) => (a.startTime || 0) - (b.startTime || 0));
-    const sortedVios = [...vios].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
-
-    const pageW = doc.internal.pageSize.getWidth();
-    const pageH = doc.internal.pageSize.getHeight();
-    const margin = 40;
-
-    // ---- Header ----
-    doc.setFillColor(...PDF_PRIMARY);
-    doc.rect(0, 0, pageW, 6, 'F');
-    doc.setTextColor(...PDF_INK);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(18);
-    doc.text('Student Exam Report', margin, 34);
-    doc.setFont('helvetica', 'bold');
-    doc.setFontSize(13);
-    doc.setTextColor(...PDF_PRIMARY);
-    doc.text('LSC', pageW - margin, 30, { align: 'right' });
-    doc.setFont('helvetica', 'normal');
-    doc.setFontSize(10);
-    doc.setTextColor(...PDF_MUTED);
-    doc.text(String(exam?.title || exam?.id || ''), margin, 50);
-    doc.text(`Generated ${new Date().toLocaleString()}`, margin, 63);
-
-    // ---- Identity + summary metrics ----
-    const percents = studentResults.map(resultPercentValue).filter((x): x is number => x !== null);
-    const bestPercent = percents.length ? Math.max(...percents) : null;
-    const passedAny = studentResults.some(r => r.finalPassed);
-    const terminated = studentResults.some(r => r.status === 'TERMINATED');
-    const integrity = computeIntegrityScore(sortedVios.map(v => ({ type: v.type })));
-    const overall = studentResults.length === 0
-      ? 'NOT ATTEMPTED'
-      : terminated ? 'TERMINATED' : (passedAny ? 'PASS' : (studentResults.some(r => r.finalPassed === false) ? 'FAIL' : 'PENDING'));
-
-    autoTable(doc, {
-      startY: 78,
-      theme: 'plain',
-      styles: { fontSize: 9, cellPadding: 3, textColor: PDF_INK },
-      columnStyles: { 0: { fontStyle: 'bold', textColor: PDF_MUTED, cellWidth: 90 }, 1: { cellWidth: 170 }, 2: { fontStyle: 'bold', textColor: PDF_MUTED, cellWidth: 90 }, 3: { cellWidth: 'auto' } },
-      body: [
-        ['Name', student?.fullName || studentId, 'Registration', student?.registrationId || '—'],
-        ['Email', student?.email || '—', 'Batch', student?.batches?.map(b => b.name).join(', ') || '—'],
-        ['Face ID', student?.enrolled ? 'Enrolled' : 'Not enrolled', 'Attempts', String(studentResults.length)],
-      ],
-    });
-
-    autoTable(doc, {
-      startY: (doc.lastAutoTable?.finalY || 78) + 8,
-      head: [['Best Score', 'Result', 'Violations', 'Integrity']],
-      body: [[
-        bestPercent === null ? '—' : `${bestPercent}%`,
-        overall,
-        String(sortedVios.length),
-        `${integrity}/100`,
-      ]],
-      styles: { fontSize: 11, halign: 'center', cellPadding: 6, fontStyle: 'bold' },
-      headStyles: { fillColor: [238, 242, 255], textColor: PDF_MUTED, fontSize: 8, halign: 'center' },
-      bodyStyles: { textColor: PDF_INK },
-      didParseCell: (data: any) => {
-        if (data.section === 'body' && data.column.index === 1) {
-          if (overall === 'PASS') data.cell.styles.textColor = [6, 118, 71];
-          else if (overall === 'FAIL' || overall === 'TERMINATED') data.cell.styles.textColor = [180, 35, 24];
-          else if (overall === 'NOT ATTEMPTED') data.cell.styles.textColor = [181, 71, 8];
-        }
-        if (data.section === 'body' && data.column.index === 3) {
-          data.cell.styles.textColor = integrity >= 80 ? [6, 118, 71] : integrity >= 55 ? [181, 71, 8] : [180, 35, 24];
-        }
-      },
-    });
-
-    // ---- Attempts overview ----
-    const attemptsY = (doc.lastAutoTable?.finalY || 120) + 20;
-    doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(...PDF_INK);
-    doc.text('Exam Attempts', margin, attemptsY);
-    if (studentResults.length === 0) {
-      doc.setFont('helvetica', 'normal'); doc.setFontSize(10); doc.setTextColor(181, 71, 8);
-      doc.text('This student was assigned the exam but did not attempt it.', margin, attemptsY + 18);
-    } else {
-      autoTable(doc, {
-        startY: attemptsY + 6,
-        head: [['#', 'Status', 'Score', 'Percent', 'Result', 'Started']],
-        body: studentResults.map(r => [
-          `${r.attemptIndex || 1}${r.attemptCount ? `/${r.attemptCount}` : ''}`,
-          r.status,
-          formatFinalScore(r),
-          formatFinalPercent(r),
-          r.finalPassed === null || r.finalPassed === undefined ? '—' : (r.finalPassed ? 'PASS' : 'FAIL'),
-          formatScheduleShort(r.startTime, tz),
-        ]),
-        styles: { fontSize: 8.5, cellPadding: 4 },
-        headStyles: { fillColor: PDF_PRIMARY, textColor: [255, 255, 255], fontSize: 8 },
-        alternateRowStyles: { fillColor: [248, 250, 255] },
-      });
-    }
-
-    // ---- Per-attempt answer sheets ----
-    studentResults.forEach(r => {
-      if (!r.answers || r.answers.length === 0) return;
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(10.5); doc.setTextColor(...PDF_INK);
-      const label = `Answer Sheet — Attempt ${r.attemptIndex || 1} (${formatFinalScore(r)}, ${formatFinalPercent(r)})`;
-      let startY = (doc.lastAutoTable?.finalY || 0) + 22;
-      if (startY > pageH - 80) { doc.addPage(); startY = margin; }
-      doc.text(label, margin, startY);
-      autoTable(doc, {
-        startY: startY + 6,
-        head: [['#', 'Question', 'Answer', 'Correct Answer', 'Marks', 'OK']],
-        body: r.answers.map((a, idx) => {
-          const { answerText, correctText } = answerDisplay(a);
-          const awarded = a.awardedMarks === null || a.awardedMarks === undefined ? '—' : String(a.awardedMarks);
-          const ok = a.isCorrect === null || a.isCorrect === undefined ? '—' : (a.isCorrect ? 'Yes' : 'No');
-          return [String(idx + 1), a.questionText, answerText, correctText, `${awarded}/${a.marks}`, ok];
-        }),
-        styles: { fontSize: 8, cellPadding: 3, valign: 'top', overflow: 'linebreak' },
-        headStyles: { fillColor: [238, 242, 255], textColor: PDF_MUTED, fontSize: 7.5 },
-        columnStyles: {
-          0: { cellWidth: 20, halign: 'center' },
-          1: { cellWidth: 165 },
-          2: { cellWidth: 120 },
-          3: { cellWidth: 120 },
-          4: { cellWidth: 42, halign: 'center' },
-          5: { cellWidth: 26, halign: 'center' },
-        },
-        didParseCell: (data: any) => {
-          if (data.section === 'body' && data.column.index === 5) {
-            if (data.cell.raw === 'Yes') data.cell.styles.textColor = [6, 118, 71];
-            else if (data.cell.raw === 'No') data.cell.styles.textColor = [180, 35, 24];
-          }
-        },
-      });
-    });
-
-    // ---- Violation distribution + timeline ----
-    if (sortedVios.length > 0) {
-      const typeCounts = new Map<string, number>();
-      sortedVios.forEach(v => typeCounts.set(v.type, (typeCounts.get(v.type) || 0) + 1));
-      let startY = (doc.lastAutoTable?.finalY || 0) + 22;
-      if (startY > pageH - 80) { doc.addPage(); startY = margin; }
-      doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(...PDF_INK);
-      doc.text('Proctoring Violations', margin, startY);
-      autoTable(doc, {
-        startY: startY + 6,
-        head: [['Type', 'Count']],
-        body: Array.from(typeCounts.entries()).sort((a, b) => b[1] - a[1]).map(([t, c]) => [t.replace(/_/g, ' '), String(c)]),
-        styles: { fontSize: 8.5, cellPadding: 4 },
-        headStyles: { fillColor: [180, 35, 24], textColor: [255, 255, 255], fontSize: 8 },
-        columnStyles: { 1: { cellWidth: 60, halign: 'center' } },
-      });
-
-      autoTable(doc, {
-        startY: (doc.lastAutoTable?.finalY || 0) + 10,
-        head: [['Time', 'Type', 'Conf.', 'Description']],
-        body: sortedVios.slice(0, 60).map(v => [
-          new Date(v.timestamp).toLocaleString(),
-          v.type.replace(/_/g, ' ') + ((v.episodeCount ?? 1) > 1 && (v.episodeMs ?? 0) >= 1000
-            ? ` (continuous ${formatEpisodeDuration(v.episodeMs || 0)}, ${v.episodeCount}x)`
-            : ''),
-          v.confidence !== null && v.confidence !== undefined ? `${Math.round(Number(v.confidence) * 100)}%` : '—',
-          v.description || '—',
-        ]),
-        styles: { fontSize: 7.5, cellPadding: 3, overflow: 'linebreak' },
-        headStyles: { fillColor: [238, 242, 255], textColor: PDF_MUTED, fontSize: 7.5 },
-        columnStyles: { 0: { cellWidth: 105 }, 1: { cellWidth: 95 }, 2: { cellWidth: 34, halign: 'center' }, 3: { cellWidth: 'auto' } },
-      });
-
-      // Snapshot grid
-      const snaps = sortedVios.filter(v => v.snapshot).slice(0, 24);
-      if (snaps.length > 0) {
-        let sy = (doc.lastAutoTable?.finalY || 0) + 20;
-        if (sy > pageH - 100) { doc.addPage(); sy = margin; }
-        doc.setFont('helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(...PDF_INK);
-        doc.text('Violation Snapshots', margin, sy);
-        sy += 10;
-        const cols = 4;
-        const gap = 8;
-        const imgW = (pageW - margin * 2 - gap * (cols - 1)) / cols;
-        const imgH = imgW * 0.72;
-        snaps.forEach((v, i) => {
-          const col = i % cols;
-          if (col === 0 && i > 0) sy += imgH + 16;
-          if (sy + imgH > pageH - margin) { doc.addPage(); sy = margin; }
-          const x = margin + col * (imgW + gap);
-          const src = String(v.snapshot);
-          const m = /^data:image\/(\w+);/.exec(src);
-          let fmt = (m ? m[1] : 'jpeg').toUpperCase();
-          if (fmt === 'JPG') fmt = 'JPEG';
-          try {
-            doc.addImage(src, fmt, x, sy, imgW, imgH);
-          } catch {
-            doc.setDrawColor(226, 232, 240);
-            doc.rect(x, sy, imgW, imgH);
-          }
-          doc.setFontSize(6); doc.setTextColor(...PDF_MUTED); doc.setFont('helvetica', 'normal');
-          doc.text(v.type.replace(/_/g, ' ').slice(0, 22), x, sy + imgH + 8);
-        });
+    run('examReport', async () => {
+      try {
+        const [incidents, examAnalytics] = await Promise.all([
+          fetchIncidents({ examId: exam.id }),
+          analytics.length > 0
+            ? Promise.resolve(analytics)
+            : apiGet<{ questions: QuestionAnalyticsRow[] }>(`analytics.php?examId=${encodeURIComponent(exam.id)}`)
+              .then(d => d?.questions || []).catch(() => [] as QuestionAnalyticsRow[]),
+        ]);
+        await loadSnapshots([...incidents].sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0)).slice(0, 60));
+        win.show(buildExamReportHtml(reportData, exam, incidents, examAnalytics, feedback));
+      } catch (e) {
+        win.close();
+        throw e;
       }
-    }
-
-    // ---- Footer page numbers ----
-    const pageCount = doc.internal.getNumberOfPages();
-    for (let p = 1; p <= pageCount; p++) {
-      doc.setPage(p);
-      doc.setFontSize(7); doc.setTextColor(...PDF_MUTED); doc.setFont('helvetica', 'normal');
-      doc.text(`${student?.fullName || studentId} · ${exam?.title || ''}`, margin, pageH - 18);
-      doc.text(`Page ${p} of ${pageCount}`, pageW - margin, pageH - 18, { align: 'right' });
-    }
+    });
   };
 
-  const handleExportExamStudentZip = async () => {
-    setReportsMenuOpen(false);
-    if (selectedExamId === 'ALL') {
-      alert('Select a specific exam in the Exam filter to generate its student reports.');
-      return;
-    }
-    const exam = exams.find(e => e.id === selectedExamId);
-    // Cover EVERY assigned student (directly or via batch) plus anyone with an attempt —
-    // students who didn't sit the exam get a short "did not attempt" report so the ZIP is complete.
-    const assignedIds = new Set(exam?.assignedStudentIds || []);
-    const assignedBatches = new Set((exam?.assignedBatchIds || []).map(Number));
-    const eligibleIds = students
-      .filter(s => assignedIds.has(s.id) || s.batches.some(b => assignedBatches.has(b.id)))
-      .map(s => s.id);
-    const attemptedIds = results.filter(r => r.examId === selectedExamId).map(r => r.studentId);
-    const studentIds = Array.from(new Set<string>([...eligibleIds, ...attemptedIds]))
-      .sort((a, b) => (students.find(s => s.id === a)?.fullName || a).localeCompare(students.find(s => s.id === b)?.fullName || b));
-    if (studentIds.length === 0) {
-      alert('No assigned students or attempts found for this exam yet.');
-      return;
-    }
-    if (studentIds.length > 80 && !confirm(`Generate ${studentIds.length} PDF reports and bundle them into one ZIP? This can take a moment.`)) {
-      return;
-    }
-
-    setExamZipBusy(true);
-    setZipProgress('Loading…');
-    try {
+  const buildExamStudentZip = (exam: Exam, studentIds: string[]) => {
+    run('zip', async () => {
+      setZipProgress('Loading…');
       const [jsPdfMod, autoTableMod, jsZipMod] = await Promise.all([
         import('jspdf'),
         import('jspdf-autotable'),
@@ -1430,320 +688,125 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
       const autoTable = autoTableMod.default;
       const JSZip = jsZipMod.default;
 
-      const vios = await fetchExamViolations(selectedExamId);
-      const viosByStudent = new Map<string, DossierViolation[]>();
-      vios.forEach(v => {
+      const incidents = await fetchIncidents({ examId: exam.id });
+      const byStudent = new Map<string, ReportViolation[]>();
+      incidents.forEach(v => {
         if (!v.studentId) return;
-        const list = viosByStudent.get(v.studentId) || [];
+        const list = byStudent.get(v.studentId) || [];
         list.push(v);
-        viosByStudent.set(v.studentId, list);
+        byStudent.set(v.studentId, list);
       });
+      // Each PDF prints up to 24 evidence images: load exactly those.
+      setZipProgress('Loading images…');
+      const toLoad: ReportViolation[] = [];
+      byStudent.forEach(list => {
+        list.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+        toLoad.push(...list.filter(v => v.snapshot || v.snapshotId).slice(0, 24));
+      });
+      await loadSnapshots(toLoad);
 
-      const tz = resolveExamTimezone(exam?.timezone);
       const zip = new JSZip();
       const usedNames = new Set<string>();
-
       for (let i = 0; i < studentIds.length; i++) {
         const sid = studentIds[i];
         setZipProgress(`Building ${i + 1} of ${studentIds.length}…`);
         // Yield to the event loop so the progress label repaints.
         await new Promise(res => setTimeout(res, 0));
         const doc = new JsPDF({ unit: 'pt', format: 'a4' });
-        buildStudentExamPdf(doc, autoTable, sid, exam, viosByStudent.get(sid) || [], tz);
-        const student = students.find(s => s.id === sid);
-        const safeName = (student?.fullName || sid).replace(/[^\w\-]+/g, '_');
-        const reg = (student?.registrationId || sid).replace(/[^\w\-]+/g, '_');
-        let fname = `${reg}_${safeName}.pdf`;
+        buildStudentExamPdf(doc, autoTable, reportData, sid, exam, byStudent.get(sid) || [], {
+          notAttemptedReason: attemptReasons[sid]?.reason,
+        });
+        const student = studentById.get(sid);
+        const base = `${safeFileName(student?.registrationId || sid, 'student')}_${safeFileName(student?.fullName || '', 'report')}`;
+        let fname = `${base}.pdf`;
         let n = 2;
-        while (usedNames.has(fname)) { fname = `${reg}_${safeName}_${n++}.pdf`; }
+        while (usedNames.has(fname)) { fname = `${base}_${n++}.pdf`; }
         usedNames.add(fname);
         zip.file(fname, doc.output('arraybuffer'));
       }
 
       setZipProgress('Compressing…');
       const blob = await zip.generateAsync({ type: 'blob' });
-      const safeExam = (exam?.title || 'exam').replace(/[^\w\-]+/g, '_');
-      const stamp = new Date().toISOString().slice(0, 10);
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = `${safeExam}_student_reports_${stamp}.zip`;
+      link.download = `${safeFileName(exam.title, 'exam')}_student_reports_${fileStamp()}.zip`;
       document.body.appendChild(link);
       link.click();
       document.body.removeChild(link);
-      URL.revokeObjectURL(url);
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      setNotice({ tone: 'success', text: `${studentIds.length} student report${studentIds.length === 1 ? '' : 's'} downloaded as one ZIP file.` });
+    });
+  };
+
+  const handleExportExamStudentZip = () => {
+    setReportsMenuOpen(false);
+    if (!selectedExam) {
+      setNotice({ tone: 'info', text: 'Choose an exam in the Exam filter first, then download its student reports.' });
+      return;
+    }
+    const exam = selectedExam;
+    // Cover EVERY assigned student (directly or via batch) plus anyone with an attempt — students who
+    // didn't sit the exam get a short "did not attempt" report so the ZIP is complete.
+    const roster = examRoster(exam, students, results);
+    const attemptedIds = results.filter(r => r.examId === exam.id).map(r => r.studentId);
+    const studentIds = Array.from(new Set<string>([...roster.eligible.map(s => s.id), ...attemptedIds]))
+      .sort((a, b) => studentName(a).localeCompare(studentName(b)));
+    if (studentIds.length === 0) {
+      setNotice({ tone: 'info', text: 'This exam has no assigned students or attempts yet.' });
+      return;
+    }
+    if (studentIds.length > 80) {
+      setConfirmAsk({
+        title: 'Build many reports?',
+        text: `This builds ${studentIds.length} PDF reports and puts them in one ZIP file. It can take a few minutes; keep this tab open until the download starts.`,
+        action: `Build ${studentIds.length} reports`,
+        onYes: () => buildExamStudentZip(exam, studentIds),
+      });
+      return;
+    }
+    buildExamStudentZip(exam, studentIds);
+  };
+
+  const handleExportRosterReport = () => {
+    setReportsMenuOpen(false);
+    const win = openReportWindow('Student Roster Report');
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
+    }
+    win.show(buildRosterReportHtml(reportData, rosterRows(reportData)));
+  };
+
+  const handleExportRosterCsv = () => {
+    setReportsMenuOpen(false);
+    downloadCsv(`student_roster_${fileStamp()}.csv`, rosterCsvRows(rosterRows(reportData)));
+  };
+
+  const handleExportOverallReport = () => {
+    setReportsMenuOpen(false);
+    if (!report) return;
+    const win = openReportWindow('Overall Results Report');
+    if (!win) {
+      setNotice({ tone: 'error', text: POPUP_BLOCKED });
+      return;
+    }
+    win.show(buildOverallReportHtml(report, feedback, orgName));
+  };
+
+  // Certification is on-demand only — this is the one place that ever calls ISSUE_NOW. The button that
+  // triggers it is only rendered when the exam's certificateEnabled toggle is on and the result has
+  // finally passed (see the panel below); the server re-checks both anyway.
+  const handleIssueCertificate = async (sessionId: number) => {
+    setCertBusy(true);
+    try {
+      const res = await apiPost<{ ok: boolean; status: string }>('certificates.php', { action: 'ISSUE_NOW', sessionId });
+      setCertStatus(prev => ({ ...prev, [sessionId]: res?.status || 'ISSUED' }));
     } catch (e) {
-      console.error('Failed to build student report ZIP:', e);
-      alert('Could not generate the reports. Please try again.');
+      setNotice({ tone: 'error', text: getApiErrorMessage(e, 'Could not issue the certificate.') });
     } finally {
-      setExamZipBusy(false);
-      setZipProgress('');
+      setCertBusy(false);
     }
-  };
-
-  const computeRosterRows = async () => {
-    const allVios = await fetchAllViolations();
-    const vioByStudent = new Map<string, number>();
-    allVios.forEach(v => {
-      if (v.studentId) vioByStudent.set(v.studentId, (vioByStudent.get(v.studentId) || 0) + 1);
-    });
-    return students.map(s => {
-      const rs = results.filter(r => r.studentId === s.id);
-      const percents = rs.map(resultPercentValue).filter((x): x is number => x !== null);
-      const avg = percents.length ? Math.round(percents.reduce((a, b) => a + b, 0) / percents.length) : null;
-      const passed = rs.filter(r => r.finalPassed).length;
-      const vio = vioByStudent.get(s.id) || 0;
-      return { s, attempts: rs.length, avg, passed, vio };
-    }).sort((a, b) => (b.vio - a.vio) || ((b.avg ?? -1) - (a.avg ?? -1)));
-  };
-
-  const handleExportRosterReport = async () => {
-    setReportsMenuOpen(false);
-    setRosterBusy(true);
-    try {
-      const rows = await computeRosterRows();
-      const enrolledCount = students.filter(s => s.enrolled).length;
-      const flaggedCount = rows.filter(r => r.vio > 0).length;
-      const cohortPercents = rows.map(r => r.avg).filter((x): x is number => x !== null);
-      const cohortAvg = cohortPercents.length ? Math.round(cohortPercents.reduce((a, b) => a + b, 0) / cohortPercents.length) : 0;
-
-      const bodyRows = rows.map(r => `
-        <tr>
-          <td>${escapeHtml(r.s.fullName)}</td>
-          <td>${escapeHtml(r.s.registrationId)}</td>
-          <td>${escapeHtml(r.s.batches.map(b => b.name).join(', ') || '-')}</td>
-          <td style="text-align:center">${r.s.enrolled ? 'Yes' : 'No'}</td>
-          <td style="text-align:center">${r.attempts}</td>
-          <td style="text-align:center">${r.avg === null ? '-' : `${r.avg}%`}</td>
-          <td style="text-align:center">${r.passed}/${r.attempts}</td>
-          <td style="text-align:center" class="${r.vio > 0 ? 'risk' : ''}">${r.vio}</td>
-        </tr>`).join('');
-
-      const body = `
-        <div class="brand">
-          <div>
-            <h1>Student Roster Report</h1>
-            <div class="sub">${students.length} students &middot; Generated ${escapeHtml(new Date().toLocaleString())}</div>
-          </div>
-          <strong>LSC</strong>
-        </div>
-        <div class="grid">
-          <div class="metric"><span>Students</span><strong>${students.length}</strong></div>
-          <div class="metric"><span>Face ID Enrolled</span><strong>${enrolledCount}/${students.length}</strong></div>
-          <div class="metric"><span>Cohort Avg Score</span><strong>${cohortAvg}%</strong></div>
-          <div class="metric"><span>Flagged (violations)</span><strong class="${flaggedCount > 0 ? 'risk' : ''}">${flaggedCount}</strong></div>
-        </div>
-        <table>
-          <thead><tr><th>Name</th><th>Registration</th><th>Batch</th><th>Face ID</th><th>Attempts</th><th>Avg Score</th><th>Passed</th><th>Violations</th></tr></thead>
-          <tbody>${bodyRows || '<tr><td colspan="8">No students found.</td></tr>'}</tbody>
-        </table>`;
-      openPrintWindow(wrapPrintDocument('Student Roster Report', body));
-    } finally {
-      setRosterBusy(false);
-    }
-  };
-
-  const handleExportRosterCsv = async () => {
-    setReportsMenuOpen(false);
-    setRosterBusy(true);
-    try {
-      const rows = await computeRosterRows();
-      const csvRows: string[][] = [
-        ['Name', 'Registration ID', 'Email', 'Batch', 'Face ID Enrolled', 'Attempts', 'Avg Score %', 'Passed', 'Violations'],
-        ...rows.map(r => [
-          r.s.fullName,
-          r.s.registrationId,
-          r.s.email || '',
-          r.s.batches.map(b => b.name).join(', '),
-          r.s.enrolled ? 'Yes' : 'No',
-          String(r.attempts),
-          r.avg === null ? '' : String(r.avg),
-          // Not "1/3": Excel opens that as the date 1-Mar.
-          `${r.passed} of ${r.attempts}`,
-          String(r.vio),
-        ]),
-      ];
-      const stamp = new Date().toISOString().slice(0, 10);
-      downloadCsv(`student_roster_${stamp}.csv`, csvRows);
-    } finally {
-      setRosterBusy(false);
-    }
-  };
-
-  // Excel, not CSV: Excel read a CSV score such as "11/60" as the date "Nov-60" and long phone
-  // numbers as "9.19E+11". The .xlsx states each cell's type.
-  const handleExportFiltered = async () => {
-    try {
-      const stamp = new Date().toISOString().slice(0, 10);
-      await downloadXlsx(`results_${stamp}.xlsx`, [resultsSheet(filteredResults, students, exams)]);
-    } catch {
-      alert('Could not create the Excel file. Please try again.');
-    }
-  };
-
-  // Attendance for the selected exam: every assigned candidate, Appeared or Not Appeared.
-  const handleExportAttendance = async () => {
-    const exam = exams.find(e => e.id === selectedExamId);
-    if (!exam) {
-      alert('Select a specific exam in the Exam filter to download its attendance.');
-      return;
-    }
-    const rows = attendanceRows(exam, students, results);
-    if (rows.length === 0) {
-      alert('No candidates are assigned to this exam and nobody has attempted it yet.');
-      return;
-    }
-    try {
-      const safeExam = (exam.title || 'exam').replace(/[^\w\-]+/g, '_');
-      const stamp = new Date().toISOString().slice(0, 10);
-      await downloadXlsx(`attendance_${safeExam}_${stamp}.xlsx`, [attendanceSheet([exam], rows)]);
-    } catch {
-      alert('Could not create the Excel file. Please try again.');
-    }
-  };
-
-  // One workbook: Dashboard (exam statistics), Results and Attendance — for the selected exam, or
-  // for every exam when the filter is on All. Other filters (batch, status, search) do not apply.
-  const handleExportExamWorkbook = async () => {
-    const scope = selectedExamId === 'ALL' ? exams : exams.filter(e => e.id === selectedExamId);
-    if (scope.length === 0) {
-      alert('There are no exams to report on yet.');
-      return;
-    }
-    try {
-      const name = scope.length === 1 ? (scope[0].title || 'exam').replace(/[^\w\-]+/g, '_') : 'all_exams';
-      const stamp = new Date().toISOString().slice(0, 10);
-      await downloadXlsx(`exam_report_${name}_${stamp}.xlsx`, examWorkbookSheets(scope, students, results));
-    } catch {
-      alert('Could not create the Excel file. Please try again.');
-    }
-  };
-
-  const handleExportAnswerSheet = () => {
-    if (!selectedResult) return;
-    const exam = exams.find(e => e.id === selectedResult.examId);
-    const student = students.find(s => s.id === selectedResult.studentId);
-
-    const rows: string[][] = [
-      ['Exam', exam?.title || selectedResult.examId],
-      ['Student', student?.fullName || selectedResult.studentId],
-      ['Registration ID', student?.registrationId || ''],
-      ['Status', selectedResult.status],
-      // Not "11 / 60": Excel opens that as the date Nov-60.
-      ['Score', formatScore(selectedResult).replace(' / ', ' out of ')],
-      ['Percent', formatPercent(selectedResult)],
-      [],
-      ['Q#', 'Question', 'Type', 'Answer', 'Correct Answer', 'Marks', 'Awarded', 'Correct?'],
-    ];
-
-    selectedResult.answers.forEach((a, idx) => {
-      const { answerText, correctText } = formatResultAnswer(a);
-      rows.push([
-        String(idx + 1),
-        a.questionText,
-        a.questionType,
-        answerText,
-        correctText,
-        String(a.marks),
-        a.awardedMarks === null || a.awardedMarks === undefined ? '' : String(a.awardedMarks),
-        a.isCorrect === null || a.isCorrect === undefined ? '' : (a.isCorrect ? 'Yes' : 'No'),
-      ]);
-    });
-
-    const safeExam = (exam?.title || 'exam').replace(/[^\w\-]+/g, '_');
-    const safeStudent = (student?.fullName || 'student').replace(/[^\w\-]+/g, '_');
-    downloadCsv(`answer_sheet_${safeExam}_${safeStudent}.csv`, rows);
-  };
-
-  const handleExportAnswerSheetPdf = () => {
-    if (!selectedResult) return;
-    const exam = exams.find(e => e.id === selectedResult.examId);
-    const student = students.find(s => s.id === selectedResult.studentId);
-    const safeExam = (exam?.title || 'exam').replace(/[^\w\-]+/g, '_');
-    const safeStudent = (student?.fullName || 'student').replace(/[^\w\-]+/g, '_');
-
-    const answerRows = selectedResult.answers.map((a, idx) => {
-      const { answerText, correctText } = formatResultAnswer(a);
-      const awarded = a.awardedMarks === null || a.awardedMarks === undefined ? '' : String(a.awardedMarks);
-      const correct = a.isCorrect === null || a.isCorrect === undefined ? '' : (a.isCorrect ? 'Yes' : 'No');
-      return `
-        <tr>
-          <td>${idx + 1}</td>
-          <td>${escapeHtml(a.questionText)}</td>
-          <td>${escapeHtml(String(a.questionType || ''))}</td>
-          <td>${escapeHtml(answerText)}</td>
-          <td>${escapeHtml(correctText)}</td>
-          <td>${a.marks}</td>
-          <td>${awarded}</td>
-          <td>${correct}</td>
-        </tr>
-      `;
-    }).join('');
-
-    const html = `
-      <!doctype html>
-      <html>
-        <head>
-          <meta charset="utf-8" />
-          <title>Answer Sheet - ${escapeHtml(safeExam)} - ${escapeHtml(safeStudent)}</title>
-          <style>
-            body { font-family: Arial, sans-serif; margin: 24px; color: #0f172a; }
-            h1 { font-size: 20px; margin: 0 0 8px; }
-            h2 { font-size: 14px; margin: 0 0 16px; color: #475569; }
-            .meta { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; margin-bottom: 16px; }
-            .card { border: 1px solid #e2e8f0; padding: 10px; border-radius: 8px; font-size: 12px; }
-            .label { text-transform: uppercase; font-size: 10px; color: #64748b; letter-spacing: 1px; }
-            .value { font-weight: 600; margin-top: 4px; }
-            table { width: 100%; border-collapse: collapse; font-size: 11px; }
-            th, td { border: 1px solid #e2e8f0; padding: 6px; vertical-align: top; }
-            th { background: #f1f5f9; text-transform: uppercase; letter-spacing: 0.08em; font-size: 9px; color: #475569; }
-            .summary { margin: 12px 0 18px; font-size: 12px; color: #334155; }
-          </style>
-        </head>
-        <body>
-          <h1>Answer Sheet</h1>
-          <h2>${escapeHtml(exam?.title || selectedResult.examId)} - ${escapeHtml(student?.fullName || selectedResult.studentId)}</h2>
-          <div class="summary">
-            Attempt ${selectedResult.attemptIndex || 1}${selectedResult.attemptCount ? `/${selectedResult.attemptCount}` : ''} -
-            Score ${formatScore(selectedResult)} (${formatPercent(selectedResult)}) -
-            Final ${formatFinalScore(selectedResult)} (${formatFinalPercent(selectedResult)})
-          </div>
-          <div class="meta">
-            <div class="card">
-              <div class="label">Student</div>
-              <div class="value">${escapeHtml(student?.fullName || selectedResult.studentId)}</div>
-            </div>
-            <div class="card">
-              <div class="label">Registration ID</div>
-              <div class="value">${escapeHtml(student?.registrationId || '')}</div>
-            </div>
-            <div class="card">
-              <div class="label">Status</div>
-              <div class="value">${escapeHtml(selectedResult.status)}</div>
-            </div>
-          </div>
-          <table>
-            <thead>
-              <tr>
-                <th>Q#</th>
-                <th>Question</th>
-                <th>Type</th>
-                <th>Answer</th>
-                <th>Correct Answer</th>
-                <th>Marks</th>
-                <th>Awarded</th>
-                <th>Correct?</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${answerRows}
-            </tbody>
-          </table>
-        </body>
-      </html>
-    `;
-
-    openPrintWindow(html);
   };
 
   const handleSaveRegrade = async () => {
@@ -1761,6 +824,11 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
       })
       .filter((c): c is { questionId: string; awardedMarks: number | null } => c !== null);
 
+    if (changes.length === 0) {
+      setEditMode(false);
+      return;
+    }
+
     // The server stores whatever number it is sent, so an out-of-range mark (e.g. 50 on a 5-mark
     // question) would push the attempt past 100% and could flip it to PASS. Hold the input to the
     // same 0..marks range the field advertises; clearing a field (back to "Pending") is still allowed.
@@ -1772,10 +840,9 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
     if (invalid.length > 0) {
       const labels = invalid.map(c => {
         const idx = selectedResult.answers.findIndex(a => a.questionId === c.questionId);
-        const max = selectedResult.answers[idx]?.marks ?? 0;
-        return `Question ${idx + 1} (0–${max})`;
+        return `question ${idx + 1} (0 to ${selectedResult.answers[idx]?.marks ?? 0})`;
       });
-      alert(`Marks must be between 0 and the question's maximum:\n${labels.join('\n')}`);
+      setNotice({ tone: 'error', text: `Marks must be between 0 and the question's maximum: ${labels.join(', ')}.` });
       return;
     }
 
@@ -1790,1039 +857,1412 @@ export const Results: React.FC<ResultsProps> = ({ exams, students, role }) => {
       await loadResults();
       await loadAudit(selectedResult.sessionId);
       setEditMode(false);
-    } catch (e: any) {
+      setNotice({ tone: 'success', text: `Marks saved for ${studentName(selectedResult.studentId)}.` });
+    } catch (e) {
       console.error('Failed to save regrade:', e);
-      alert(e?.message || 'Could not save the mark changes. Please try again.');
+      setNotice({ tone: 'error', text: getApiErrorMessage(e, 'Could not save the mark changes. Please try again.') });
     } finally {
       setSaving(false);
     }
   };
 
+  const formatRate = (value: number) => `${Math.round(value * 100)}%`;
+  const formatSeconds = (value: number) => `${Math.round(value)}s`;
+  const scopedFeedback = useMemo(() => feedbackInRange(feedback, report?.dateFilter ?? null), [feedback, report]);
+
+  const busyLabel = busy === 'zip' ? (zipProgress || 'Building…') : busy ? 'Building report…' : '';
+  const examNeeded = selectedExamId === 'ALL';
+
+  const menuItem = (opts: {
+    icon: React.ReactNode;
+    title: string;
+    hint: string;
+    onClick: () => void;
+    disabled?: boolean;
+  }) => (
+    <button
+      type="button"
+      role="menuitem"
+      onClick={opts.onClick}
+      disabled={opts.disabled || !!busy}
+      className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-45 disabled:hover:bg-transparent flex items-start gap-2.5"
+    >
+      <span className="mt-0.5 shrink-0">{opts.icon}</span>
+      <span className="min-w-0">
+        <span className="block text-sm font-medium text-slate-800">{opts.title}</span>
+        <span className="block text-[11px] text-slate-500">{opts.hint}</span>
+      </span>
+    </button>
+  );
+
+  const tabs: Array<{ id: TabId; label: string; icon: React.ReactNode; count?: number }> = [
+    { id: 'results', label: 'Results', icon: <ClipboardList size={15} />, count: tableBase.length },
+    { id: 'notAttempted', label: 'Not attempted', icon: <UserX size={15} />, count: notAttempted ? notAttempted.notAttempted.length : undefined },
+    { id: 'analytics', label: 'Question analytics', icon: <BarChart3 size={15} /> },
+    { id: 'report', label: 'Overall report', icon: <GraduationCap size={15} /> },
+  ];
+
+  const outcomeChips: Array<{ id: OutcomeFilter; label: string; active: string }> = [
+    { id: 'ALL', label: 'All', active: 'border-blue-300 bg-blue-50 text-blue-700' },
+    { id: 'PASS', label: 'Passed', active: 'border-teal-300 bg-teal-50 text-teal-700' },
+    { id: 'FAIL', label: 'Failed', active: 'border-rose-300 bg-rose-50 text-rose-700' },
+    { id: 'TERMINATED', label: 'Terminated', active: 'border-rose-300 bg-rose-50 text-rose-700' },
+    { id: 'PENDING', label: 'Pending grading', active: 'border-amber-300 bg-amber-50 text-amber-700' },
+  ];
+
+  const showExamColumn = selectedExamId === 'ALL';
+
+  // ---- The open attempt (side panel) ----
+  const panelAnswers = useMemo(() => {
+    if (!selectedResult) return [];
+    return selectedResult.answers
+      .map((answer, idx) => ({ answer, idx }))
+      .filter(({ answer }) => {
+        if (answerFilter === 'INCORRECT') return answer.isCorrect === false;
+        if (answerFilter === 'UNANSWERED') return isUnanswered(answer);
+        if (answerFilter === 'PENDING') return needsGrading(answer);
+        return true;
+      });
+  }, [selectedResult, answerFilter]);
+  const answerCounts = useMemo(() => {
+    const answers = selectedResult?.answers || [];
+    return {
+      ALL: answers.length,
+      INCORRECT: answers.filter(a => a.isCorrect === false).length,
+      UNANSWERED: answers.filter(isUnanswered).length,
+      PENDING: answers.filter(needsGrading).length,
+    };
+  }, [selectedResult]);
+
+  const renderPanel = () => {
+    if (!selectedResult) return null;
+    const r = selectedResult;
+    const student = studentById.get(r.studentId);
+    const exam = examById.get(r.examId);
+    const tz = tzOf(r.examId);
+    const outcome = outcomeOf(r);
+    const taken = timeTakenText(r);
+    const canCertify = canManageResults && r.finalPassed && !!exam?.certificateEnabled;
+    const questionNumber = (questionId?: string | null): string => {
+      const idx = questionId ? r.answers.findIndex(a => a.questionId === questionId) : -1;
+      return idx >= 0 ? `question ${idx + 1}` : 'the attempt';
+    };
+
+    return (
+      <div className="fixed inset-0 z-[200] flex justify-end bg-slate-900/40" onClick={() => { if (!editMode) closePanel(); }}>
+        <aside
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Result of ${student?.fullName || r.studentId}`}
+          onClick={e => e.stopPropagation()}
+          className="h-full w-full max-w-3xl bg-white shadow-2xl flex flex-col"
+        >
+          <header className="px-5 py-4 border-b border-slate-200">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-base font-semibold text-slate-900 break-words">{student?.fullName || r.studentId}</h3>
+                  <OutcomeBadge outcome={outcome} />
+                </div>
+                <p className="text-xs text-slate-500 mt-1 break-words">
+                  {[student?.registrationId, student?.batches?.map(b => b.name).join(', '), student?.email].filter(Boolean).join(' · ') || 'No student details on file'}
+                </p>
+                <p className="text-sm text-slate-700 mt-1 break-words">{exam?.title || r.examId}</p>
+              </div>
+              <div className="flex items-center gap-1 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => selectedIndex > 0 && setSelectedSessionId(filteredResults[selectedIndex - 1].sessionId)}
+                  disabled={selectedIndex <= 0 || editMode}
+                  aria-label="Previous result in the table"
+                  title="Previous result"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
+                >
+                  <ChevronLeft size={18} />
+                </button>
+                <span className="text-[11px] text-slate-400 tabular-nums min-w-[52px] text-center">
+                  {selectedIndex >= 0 ? `${selectedIndex + 1} of ${filteredResults.length}` : ''}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => selectedIndex >= 0 && selectedIndex < filteredResults.length - 1 && setSelectedSessionId(filteredResults[selectedIndex + 1].sessionId)}
+                  disabled={selectedIndex < 0 || selectedIndex >= filteredResults.length - 1 || editMode}
+                  aria-label="Next result in the table"
+                  title="Next result"
+                  className="p-1.5 rounded-lg text-slate-500 hover:bg-slate-100 disabled:opacity-30 disabled:hover:bg-transparent"
+                >
+                  <ChevronRight size={18} />
+                </button>
+                <button type="button" onClick={closePanel} disabled={saving} aria-label="Close" className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 hover:text-slate-700 disabled:opacity-40">
+                  <X size={18} />
+                </button>
+              </div>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              {canManageResults && !editMode && (
+                <button
+                  type="button"
+                  onClick={() => { setDraftMarks(buildDraftMarks(r)); setEditMode(true); }}
+                  className="px-3 py-1.5 lsc-button-ghost text-xs inline-flex items-center gap-1.5"
+                >
+                  <Pencil size={13} /> Change marks
+                </button>
+              )}
+              {canManageResults && editMode && (
+                <>
+                  <button
+                    type="button"
+                    onClick={handleSaveRegrade}
+                    disabled={saving}
+                    className="px-3 py-1.5 lsc-button-primary text-xs disabled:opacity-60"
+                  >
+                    {saving ? 'Saving…' : 'Save marks'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => { setDraftMarks(buildDraftMarks(r)); setEditMode(false); }}
+                    disabled={saving}
+                    className="px-3 py-1.5 lsc-button-ghost text-xs"
+                  >
+                    Cancel
+                  </button>
+                </>
+              )}
+              {!editMode && (
+                <>
+                  <button type="button" onClick={handleExportAnswerSheetPdf} className="px-3 py-1.5 lsc-button-ghost text-xs inline-flex items-center gap-1.5">
+                    <Printer size={13} /> Answer sheet (PDF)
+                  </button>
+                  <button type="button" onClick={handleExportAnswerSheetCsv} className="px-3 py-1.5 lsc-button-ghost text-xs inline-flex items-center gap-1.5">
+                    <Download size={13} /> Answer sheet (CSV)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportStudentDossier(r.studentId)}
+                    disabled={!!busy}
+                    title="Every attempt and every proctoring incident of this student"
+                    className="px-3 py-1.5 lsc-button-ghost text-xs inline-flex items-center gap-1.5"
+                  >
+                    <FileText size={13} /> {busy === 'dossier' ? 'Building…' : 'Student dossier (PDF)'}
+                  </button>
+                  {canCertify && (
+                    <button
+                      type="button"
+                      onClick={() => handleIssueCertificate(r.sessionId)}
+                      disabled={certBusy}
+                      title="Issue a certificate for this result"
+                      className="px-3 py-1.5 rounded-[10px] border border-emerald-200 bg-emerald-50 text-xs text-emerald-700 font-medium hover:bg-emerald-100 disabled:opacity-50 inline-flex items-center gap-1.5"
+                    >
+                      <Award size={13} />
+                      {certBusy ? 'Issuing…' : certStatus[r.sessionId] ? `Certificate: ${certStatus[r.sessionId]}` : 'Issue certificate'}
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          </header>
+
+          <div className="flex-1 overflow-y-auto px-5 py-4 space-y-4">
+            {notice && <NoticeBar notice={notice} onClose={() => setNotice(null)} />}
+
+            {r.status === 'TERMINATED' && (
+              <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3">
+                <div className="flex items-center gap-2 text-sm font-semibold text-rose-800">
+                  <ShieldAlert size={15} /> This attempt was terminated and is recorded as a fail
+                </div>
+                {r.terminationReason && <div className="mt-1 text-xs text-rose-700">{r.terminationReason}</div>}
+              </div>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <PanelFact label="Score" value={percentText(r)} sub={scoreText(r)} />
+              <PanelFact
+                label="Attempt"
+                value={attemptText(r)}
+                sub={isFinalAttempt(r) ? 'Counts as the result' : 'An earlier attempt'}
+              />
+              <PanelFact label="Time taken" value={taken || '—'} sub={typeof r.answeredCount === 'number' ? `${r.answeredCount} answered` : undefined} />
+              <PanelFact
+                label="Violations"
+                value={String(r.violationCount ?? 0)}
+                sub={(r.violationCount ?? 0) > 0 ? 'incidents — see the dossier' : 'none flagged'}
+                tone={(r.violationCount ?? 0) > 0 ? 'warm' : undefined}
+              />
+            </div>
+            <p className="text-xs text-slate-500">
+              Started {formatScheduleShort(r.startTime, tz)}
+              {r.endTime ? ` · finished ${shortWhen(r.endTime, tz)}` : ''}
+            </p>
+
+            {siblingAttempts.length > 1 && (
+              <div className="rounded-lg border border-slate-200 p-3">
+                <div className="text-xs font-semibold text-slate-600">All attempts on this exam</div>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  {siblingAttempts.map(a => {
+                    const current = a.sessionId === r.sessionId;
+                    return (
+                      <button
+                        key={a.sessionId}
+                        type="button"
+                        onClick={() => setSelectedSessionId(a.sessionId)}
+                        disabled={current || editMode}
+                        aria-current={current ? 'true' : undefined}
+                        className={`px-2.5 py-1.5 rounded-lg border text-xs text-left ${current ? 'border-blue-300 bg-blue-50 text-blue-800' : 'border-slate-200 text-slate-600 hover:bg-slate-50'}`}
+                      >
+                        <span className="font-semibold">Attempt {a.attemptIndex || 1}</span>
+                        <span className="text-slate-500"> · {percentText(a)} · {OUTCOME_LABEL[outcomeOf(a)]}</span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            {editMode && (
+              <div className="rounded-lg border border-blue-200 bg-blue-50/50 p-3 grid grid-cols-1 md:grid-cols-[1fr_2fr] gap-3">
+                <div>
+                  <label htmlFor="regrade-grader" className="text-xs font-medium text-slate-600">Marked by</label>
+                  <input
+                    id="regrade-grader"
+                    type="text"
+                    className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
+                    value={graderName}
+                    onChange={e => setGraderName(e.target.value)}
+                    placeholder="Your name"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="regrade-note" className="text-xs font-medium text-slate-600">Reason for the change <span className="text-slate-400 font-normal">(kept in the history below)</span></label>
+                  <input
+                    id="regrade-note"
+                    type="text"
+                    className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
+                    value={gradeNote}
+                    onChange={e => setGradeNote(e.target.value)}
+                    placeholder="e.g. answer accepted after review"
+                  />
+                </div>
+                <p className="md:col-span-2 text-xs text-slate-500">Type the new marks next to each question, then press Save marks. The score and the pass / fail result are worked out again.</p>
+              </div>
+            )}
+
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="text-sm font-semibold text-slate-800">Answers</div>
+              {r.answers.length > 0 && (
+                <div className="flex flex-wrap gap-1.5">
+                  {([
+                    { id: 'ALL', label: 'All' },
+                    { id: 'INCORRECT', label: 'Incorrect' },
+                    { id: 'UNANSWERED', label: 'Not answered' },
+                    { id: 'PENDING', label: 'Needs marking' },
+                  ] as Array<{ id: AnswerFilter; label: string }>)
+                    .filter(f => f.id === 'ALL' || answerCounts[f.id] > 0)
+                    .map(f => (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => setAnswerFilter(f.id)}
+                        aria-pressed={answerFilter === f.id}
+                        className={`px-2.5 py-1 rounded-full border text-[11px] font-semibold ${answerFilter === f.id ? 'border-blue-300 bg-blue-50 text-blue-700' : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'}`}
+                      >
+                        {f.label} <span className="font-normal">{answerCounts[f.id]}</span>
+                      </button>
+                    ))}
+                </div>
+              )}
+            </div>
+
+            {r.answers.length === 0 && (
+              <div className="text-sm text-slate-500 rounded-lg border border-dashed border-slate-200 p-4">No answers were recorded for this attempt.</div>
+            )}
+
+            {panelAnswers.map(({ answer, idx }) => {
+              // MCQ / True-False / Yes-No all store a single option index, so all three render as
+              // the option list. Every other type stores its response in answer_json (or as a
+              // scalar), which only formatResultAnswer knows how to read — answerText alone is
+              // empty for them, which used to show "No response provided." for answered questions.
+              const isOptionType = answer.questionType === QuestionType.MCQ
+                || answer.questionType === QuestionType.TRUE_FALSE
+                || answer.questionType === QuestionType.YES_NO;
+              const isMcq = isOptionType && Array.isArray(answer.options) && answer.options.length > 0;
+              const isManual = isManualGraded(answer.questionType);
+              const formatted = isMcq ? null : formatResultAnswer(answer);
+              const responseText = formatted && formatted.answerText && formatted.answerText !== '—' ? formatted.answerText : '';
+              const correctText = formatted && !isManual && formatted.correctText !== '—' ? formatted.correctText : '';
+              const selectedIdx = answer.answerOptionIndex;
+              const correctIdx = answer.correctOptionIndex;
+              const unanswered = isUnanswered(answer);
+              // Only manually graded (free-text) questions can be "Pending"; an unanswered
+              // auto-graded question simply scored nothing.
+              const awardedText = answer.awardedMarks === null || answer.awardedMarks === undefined
+                ? (isManual ? 'Pending' : '0')
+                : `${answer.awardedMarks}`;
+              const timeLabel = answer.timeSpentSec !== null && answer.timeSpentSec !== undefined ? formatSeconds(answer.timeSpentSec) : '';
+              return (
+                <div key={`${answer.questionId}-${idx}`} className="border border-slate-200 rounded-xl p-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                        <span className="font-semibold text-slate-600">Question {idx + 1}</span>
+                        {answer.isCorrect === true && <span className="inline-flex items-center gap-1 text-teal-700"><CheckCircle2 size={13} /> Correct</span>}
+                        {answer.isCorrect === false && !unanswered && <span className="inline-flex items-center gap-1 text-rose-600"><XCircle size={13} /> Incorrect</span>}
+                        {unanswered && <span className="inline-flex items-center gap-1 text-slate-500"><Ban size={12} /> Not answered</span>}
+                        {needsGrading(answer) && !unanswered && <span className="inline-flex items-center gap-1 text-amber-700"><AlertCircle size={13} /> Needs marking</span>}
+                        {timeLabel && <span>· {timeLabel}</span>}
+                      </div>
+                      <div className="text-sm font-medium text-slate-900 mt-1 whitespace-pre-wrap break-words">{answer.questionText}</div>
+                    </div>
+                    <div className="text-xs text-slate-600 whitespace-nowrap shrink-0">
+                      {editMode ? (
+                        <div className="flex items-center gap-1.5">
+                          <input
+                            type="number"
+                            min="0"
+                            max={answer.marks}
+                            step="any"
+                            aria-label={`Marks for question ${idx + 1} (out of ${answer.marks})`}
+                            className="w-20 px-2 py-1 border border-slate-300 rounded text-sm outline-none bg-white"
+                            value={draftMarks[answer.questionId] ?? ''}
+                            onChange={e => setDraftMarks(prev => ({ ...prev, [answer.questionId]: e.target.value }))}
+                            placeholder="0"
+                          />
+                          <span className="text-slate-500">/ {answer.marks}</span>
+                        </div>
+                      ) : (
+                        <span className="inline-block px-2 py-1 rounded-lg bg-slate-100 font-semibold tabular-nums">{awardedText} / {answer.marks}</span>
+                      )}
+                    </div>
+                  </div>
+
+                  {isMcq && answer.options && (
+                    <div className="mt-3 space-y-2">
+                      {answer.options.map((opt, optIdx) => {
+                        const isSelected = selectedIdx === optIdx;
+                        const isCorrect = correctIdx === optIdx;
+                        return (
+                          <div
+                            key={optIdx}
+                            className={`flex items-center justify-between gap-3 text-sm px-3 py-2 rounded-lg border ${
+                              isCorrect
+                                ? 'border-teal-200 bg-teal-50 text-teal-800'
+                                : isSelected
+                                  ? 'border-rose-200 bg-rose-50 text-rose-700'
+                                  : 'border-slate-200 bg-white text-slate-600'
+                            }`}
+                          >
+                            <span className="break-words min-w-0">{opt}</span>
+                            <span className="text-[11px] font-medium whitespace-nowrap">
+                              {isCorrect && isSelected ? 'Student’s answer · correct' : isCorrect ? 'Correct answer' : isSelected ? 'Student’s answer' : ''}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {!isMcq && (
+                    <div className={`mt-3 border border-slate-200 rounded-lg p-3 bg-slate-50 text-sm whitespace-pre-wrap break-words ${responseText ? 'text-slate-700' : 'text-slate-400'}`}>
+                      {responseText || 'No answer given.'}
+                    </div>
+                  )}
+                  {!isMcq && correctText && (
+                    <div className="mt-2 text-xs text-teal-700">
+                      <span className="font-semibold">Correct answer:</span> {correctText}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+
+            {r.answers.length > 0 && panelAnswers.length === 0 && (
+              <div className="text-sm text-slate-500">No answers match this filter.</div>
+            )}
+
+            <div className="border-t border-slate-200 pt-4">
+              <div className="text-sm font-semibold text-slate-800 mb-2">History of mark changes</div>
+              {auditLoading && <div className="text-xs text-slate-400">Loading…</div>}
+              {!auditLoading && auditLogs.length === 0 && (
+                <div className="text-xs text-slate-500">No marks have been changed on this attempt.</div>
+              )}
+              {!auditLoading && auditLogs.length > 0 && (
+                <div className="space-y-2">
+                  {auditLogs.map(log => (
+                    <div key={log.id} className="flex items-start justify-between gap-3 border border-slate-200 rounded-lg p-3 text-xs">
+                      <div className="min-w-0">
+                        <div className="text-slate-700">
+                          <span className="font-semibold">{log.actor || 'Admin'}</span> changed {questionNumber(log.questionId)} from{' '}
+                          <span className="font-semibold">{log.previousAwardedMarks ?? 'pending'}</span> to{' '}
+                          <span className="font-semibold">{log.newAwardedMarks ?? 'pending'}</span> marks
+                        </div>
+                        {log.note && <div className="text-slate-500 mt-1 break-words">Reason: {log.note}</div>}
+                      </div>
+                      <div className="text-slate-400 whitespace-nowrap">{shortWhen(log.createdAt, tz)}</div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </aside>
+      </div>
+    );
+  };
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-4 lg:flex-row lg:items-center lg:justify-between">
+    <>
+    <div className="space-y-5">
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
         <div>
           <h2 className="lsc-title flex items-center gap-2">
-            <FileText size={20} className="text-[var(--lsc-primary)]" /> Results Analysis
+            <FileText size={20} className="text-[var(--lsc-primary)]" /> Results
           </h2>
-          <p className="lsc-subtitle mt-1">Filter by exam or student to review marks and answer sheets.</p>
+          <p className="lsc-subtitle mt-1">See who passed, open any answer sheet, and download reports.</p>
         </div>
-        <div className="flex flex-col gap-3 sm:flex-row sm:items-center">
-          <div className="relative">
-            <Search className="absolute left-3 top-2.5 text-slate-400" size={16} />
-            <input
-              type="text"
-              placeholder="Search student or exam..."
-              aria-label="Search results by student or exam"
-              className="pl-9 pr-4 py-2 border border-slate-200 rounded-lg outline-none w-full sm:w-64 text-sm bg-white"
-              value={search}
-              onChange={e => setSearch(e.target.value)}
-            />
-          </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRefresh}
+            disabled={loading}
+            className="px-3 py-2 lsc-button-ghost text-sm inline-flex items-center gap-1.5"
+          >
+            <RefreshCw size={14} className={loading ? 'animate-spin' : ''} /> Refresh
+          </button>
           <div className="relative" ref={reportsMenuRef}>
             <button
+              type="button"
               onClick={() => setReportsMenuOpen(o => !o)}
               className="px-3 py-2 lsc-button-primary text-sm flex items-center gap-1.5"
               aria-haspopup="menu"
               aria-expanded={reportsMenuOpen}
             >
-              <FileText size={14} />
-              {(dossierBusy || rosterBusy || batchBusy || examReportBusy || examZipBusy) ? (zipProgress || 'Generating…') : 'Reports & Exports'}
+              <Download size={14} />
+              {busyLabel || 'Reports & exports'}
               <ChevronDown size={14} className={`transition-transform ${reportsMenuOpen ? 'rotate-180' : ''}`} />
             </button>
             {reportsMenuOpen && (
-              <div
-                role="menu"
-                className="lsc-menu absolute right-0 mt-2 w-72 p-1.5 z-30"
-              >
-                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Students</div>
-                <button
-                  role="menuitem"
-                  onClick={() => handleExportStudentDossier()}
-                  disabled={dossierBusy || selectedStudentId === 'ALL'}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <FileText size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Student Dossier (PDF)</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedStudentId === 'ALL' ? 'Pick a student in the filter first' : 'Full proctoring report for the selected student'}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={handleExportBatchDossiers}
-                  disabled={batchBusy}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <Users size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">{batchBusy ? 'Building…' : 'Batch Dossiers (PDF)'}</span>
-                    <span className="block text-[11px] text-slate-400">Combined dossiers for all students in the current view</span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={handleExportRosterReport}
-                  disabled={rosterBusy}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <BarChart3 size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">{rosterBusy ? 'Building…' : 'Roster Report (PDF)'}</span>
-                    <span className="block text-[11px] text-slate-400">Cohort overview of every student</span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={handleExportRosterCsv}
-                  disabled={rosterBusy}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <Download size={15} className="text-slate-500 mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Roster (CSV)</span>
-                    <span className="block text-[11px] text-slate-400">Spreadsheet of all students &amp; their stats</span>
-                  </span>
-                </button>
+              <div role="menu" className="lsc-menu absolute right-0 mt-2 w-80 max-w-[calc(100vw-2rem)] p-1.5 z-30 max-h-[75vh] overflow-y-auto">
+                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">What is in the table</div>
+                {menuItem({
+                  icon: <Download size={15} className="text-slate-500" />,
+                  title: 'Results (Excel)',
+                  hint: `The ${filteredResults.length} row${filteredResults.length === 1 ? '' : 's'} in the table: marks, correct / incorrect, attempts, termination reason`,
+                  onClick: () => { void handleExportResultsXlsx(); },
+                })}
+                {menuItem({
+                  icon: <Users size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Dossiers of these students (PDF)',
+                  hint: 'One proctoring dossier per student in the table',
+                  onClick: handleExportBatchDossiers,
+                })}
 
                 <div className="my-1 border-t border-slate-100" />
-                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Exams</div>
-                <button
-                  role="menuitem"
-                  onClick={handleExportExamReport}
-                  disabled={examReportBusy || selectedExamId === 'ALL'}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <FileText size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">{examReportBusy ? 'Building…' : 'Exam Report (PDF)'}</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedExamId === 'ALL' ? 'Pick an exam in the filter first' : 'Results, analytics, violations & feedback for the selected exam'}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={handleExportExamStudentZip}
-                  disabled={examZipBusy || selectedExamId === 'ALL'}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <Download size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">{examZipBusy ? (zipProgress || 'Zipping…') : 'All Student Reports (ZIP of PDFs)'}</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedExamId === 'ALL' ? 'Pick an exam in the filter first' : 'One PDF per assigned student (incl. did-not-attempt), zipped'}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => { setReportsMenuOpen(false); void handleExportExamWorkbook(); }}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 flex items-start gap-2.5"
-                >
-                  <BarChart3 size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Exam Report (Excel)</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedExamId === 'ALL'
-                        ? 'Dashboard, Results and Attendance sheets for all exams'
-                        : 'Dashboard, Results and Attendance sheets for the selected exam'}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => { setReportsMenuOpen(false); void handleExportAttendance(); }}
-                  disabled={selectedExamId === 'ALL'}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <ClipboardList size={15} className="text-[var(--lsc-primary)] mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Attendance (Excel)</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedExamId === 'ALL'
-                        ? 'Pick an exam in the filter first'
-                        : 'Name, contact number, Appeared / Not Appeared'}
-                    </span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => { setReportsMenuOpen(false); handleExportNotAttendedCsv(); }}
-                  disabled={selectedExamId === 'ALL' || !notAttempted || notAttempted.list.length === 0}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <UserX size={15} className="text-slate-500 mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Not Attempted (CSV)</span>
-                    <span className="block text-[11px] text-slate-400">
-                      {selectedExamId === 'ALL'
-                        ? 'Pick an exam in the filter first'
-                        : notAttempted && notAttempted.list.length > 0
-                          ? `${notAttempted.list.length} assigned student(s) with no attempt`
-                          : 'All assigned students have attempted'}
-                    </span>
-                  </span>
-                </button>
+                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                  One exam {selectedExam ? <span className="normal-case font-medium text-slate-500">· {selectedExam.title}</span> : null}
+                </div>
+                {menuItem({
+                  icon: <FileText size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Exam report (PDF)',
+                  hint: examNeeded ? 'Choose an exam in the filter first' : 'Results, question analytics, violations and feedback',
+                  onClick: handleExportExamReport,
+                  disabled: examNeeded,
+                })}
+                {menuItem({
+                  icon: <Download size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'A report for every student (ZIP)',
+                  hint: examNeeded ? 'Choose an exam in the filter first' : 'One PDF per assigned student, including those who did not attempt',
+                  onClick: handleExportExamStudentZip,
+                  disabled: examNeeded,
+                })}
+                {menuItem({
+                  icon: <BarChart3 size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Exam report (Excel)',
+                  hint: selectedExam ? 'Dashboard, Results and Attendance sheets for this exam' : 'Dashboard, Results and Attendance sheets for all exams',
+                  onClick: () => { void handleExportExamWorkbook(); },
+                })}
+                {menuItem({
+                  icon: <ClipboardList size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Attendance (Excel)',
+                  hint: examNeeded ? 'Choose an exam in the filter first' : 'Name, contact number, Appeared / Not Appeared',
+                  onClick: () => { void handleExportAttendanceXlsx(); },
+                  disabled: examNeeded,
+                })}
+                {menuItem({
+                  icon: <UserX size={15} className="text-slate-500" />,
+                  title: 'Not attempted (CSV)',
+                  hint: examNeeded
+                    ? 'Choose an exam in the filter first'
+                    : notAttempted && notAttempted.notAttempted.length > 0
+                      ? `${notAttempted.notAttempted.length} assigned student${notAttempted.notAttempted.length === 1 ? '' : 's'} with no attempt`
+                      : 'Every assigned student has attempted',
+                  onClick: handleExportNotAttemptedCsv,
+                  disabled: examNeeded || !notAttempted || notAttempted.notAttempted.length === 0,
+                })}
 
                 <div className="my-1 border-t border-slate-100" />
-                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Results</div>
-                <button
-                  role="menuitem"
-                  onClick={() => { setReportsMenuOpen(false); void handleExportFiltered(); }}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 flex items-start gap-2.5"
-                >
-                  <Download size={15} className="text-slate-500 mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Results (Excel)</span>
-                    <span className="block text-[11px] text-slate-400">Filtered results: marks, correct / incorrect, attempts, termination reason</span>
-                  </span>
-                </button>
-                <button
-                  role="menuitem"
-                  onClick={() => { setReportsMenuOpen(false); handleExportEnterpriseReportPdf(); }}
-                  disabled={!report}
-                  className="w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent flex items-start gap-2.5"
-                >
-                  <BarChart3 size={15} className="text-slate-500 mt-0.5 shrink-0" />
-                  <span>
-                    <span className="block text-sm font-medium text-slate-800">Enterprise Report (PDF)</span>
-                    <span className="block text-[11px] text-slate-400">Organization-wide analytics summary</span>
-                  </span>
-                </button>
+                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">
+                  One student {selectedStudentId !== 'ALL' ? <span className="normal-case font-medium text-slate-500">· {studentName(selectedStudentId)}</span> : null}
+                </div>
+                {menuItem({
+                  icon: <FileText size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Student dossier (PDF)',
+                  hint: selectedStudentId === 'ALL' ? 'Choose a student in the filter first, or open a result' : 'Every attempt and proctoring incident of this student',
+                  onClick: () => handleExportStudentDossier(),
+                  disabled: selectedStudentId === 'ALL',
+                })}
+
+                <div className="my-1 border-t border-slate-100" />
+                <div className="px-3 pt-2 pb-1 text-[10px] font-bold uppercase tracking-wide text-slate-400">Everyone</div>
+                {menuItem({
+                  icon: <BarChart3 size={15} className="text-[var(--lsc-primary)]" />,
+                  title: 'Student roster (PDF)',
+                  hint: `All ${students.length} students with their averages and violations`,
+                  onClick: handleExportRosterReport,
+                })}
+                {menuItem({
+                  icon: <Download size={15} className="text-slate-500" />,
+                  title: 'Student roster (CSV)',
+                  hint: 'The same list, for Excel',
+                  onClick: handleExportRosterCsv,
+                })}
+                {menuItem({
+                  icon: <GraduationCap size={15} className="text-slate-500" />,
+                  title: 'Overall report (PDF)',
+                  hint: 'Exams, batches, violations and feedback across the organisation',
+                  onClick: handleExportOverallReport,
+                  disabled: !report,
+                })}
+                <div className="mx-1 mt-1 px-2 py-2 rounded-lg bg-slate-50 text-[11px] text-slate-500 flex items-start gap-1.5">
+                  <Info size={13} className="mt-0.5 shrink-0" />
+                  <span>PDF reports open in a new window with the print dialog. Choose &ldquo;Save as PDF&rdquo; there to keep a file.</span>
+                </div>
               </div>
             )}
           </div>
         </div>
       </div>
+
       {loadError && (
-        <div className="lsc-panel p-3 text-sm text-rose-700 bg-rose-50 border border-rose-200">
-          Failed to load results. {loadError}
-        </div>
+        <NoticeBar notice={{ tone: 'error', text: `The results could not be loaded. ${loadError}` }} action={{ label: 'Try again', onClick: loadResults }} />
       )}
+      {notice && !selectedResult && <NoticeBar notice={notice} onClose={() => setNotice(null)} />}
 
-      {/* ---- KPI strip: an at-a-glance read on the current filter selection ---- */}
-      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
-        <StatTile icon={<ClipboardList size={16} />} label="Attempts" value={summary.attempts}
-          sub={`${summary.completedCount} completed`} tone="primary" />
-        <StatTile icon={<CheckCircle2 size={16} />} label="Passed" value={summary.passed}
-          sub={`${summary.pendingGrade} pending grade`} tone="success" />
-        <StatTile icon={<Ban size={16} />} label="Terminated" value={summary.terminatedCount}
-          sub={summary.terminatedCount > 0 ? 'recorded as fail' : 'none'} tone={summary.terminatedCount > 0 ? 'danger' : 'neutral'} />
-        <StatTile icon={<TrendingUp size={16} />} label="Pass Rate" value={`${summary.passRate}%`}
-          sub={`avg ${summary.avgPercent}%`} tone="primary" />
-        <StatTile icon={<Award size={16} />} label="Avg Score" value={`${summary.avgPercent}%`}
-          sub="across scored attempts" tone="neutral" />
-        <StatTile icon={<ShieldAlert size={16} />} label="Violations" value={summary.violations}
-          sub={summary.violations > 0 ? 'flagged events' : 'clean'} tone={summary.violations > 0 ? 'warm' : 'neutral'} />
-      </div>
-
-      {summary.topResult && (
-        <div className="lsc-panel p-4 flex items-center gap-4">
-          <div className="w-11 h-11 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
-            <Trophy size={20} className="text-amber-500" />
+      {/* ---- Filters: what the tiles, the table and the "table" exports all follow ---- */}
+      <div className="lsc-panel p-4 space-y-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-[minmax(0,1.3fr)_minmax(0,1fr)_minmax(0,1fr)] gap-3">
+          <div>
+            <label htmlFor="results-exam-filter" className="block text-xs font-medium text-slate-600 mb-1">Exam</label>
+            <select
+              id="results-exam-filter"
+              value={selectedExamId}
+              onChange={e => setSelectedExamId(e.target.value)}
+              className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
+            >
+              <option value="ALL">All exams</option>
+              {exams.map(exam => (
+                <option key={exam.id} value={exam.id}>{exam.title}</option>
+              ))}
+            </select>
           </div>
-          <div className="min-w-0 flex-1">
-            <div className="text-[11px] uppercase tracking-widest text-slate-400">Top Performer</div>
-            <div className="text-sm font-semibold text-slate-900 truncate">
-              {students.find(s => s.id === summary.topResult?.studentId)?.fullName || summary.topResult?.studentId}
-              <span className="text-slate-400 font-normal"> · {exams.find(e => e.id === summary.topResult?.examId)?.title || summary.topResult?.examId}</span>
+          <div>
+            <span id="results-student-filter-label" className="block text-xs font-medium text-slate-600 mb-1">Student</span>
+            <StudentPicker students={students} value={selectedStudentId} onChange={setSelectedStudentId} labelledBy="results-student-filter-label" />
+          </div>
+          <div className="md:col-span-2 xl:col-span-1">
+            <label htmlFor="results-search" className="block text-xs font-medium text-slate-600 mb-1">Search</label>
+            <div className="relative">
+              <Search className="absolute left-3 top-2.5 text-slate-400" size={16} aria-hidden="true" />
+              <input
+                id="results-search"
+                type="search"
+                placeholder="Name, registration ID, email or exam"
+                className="pl-9 pr-3 py-2 border border-slate-200 rounded-lg outline-none w-full text-sm bg-white"
+                value={search}
+                onChange={e => setSearch(e.target.value)}
+              />
             </div>
           </div>
-          <div className="text-right shrink-0">
-            <div className="text-lg font-bold text-[var(--lsc-primary)]">{formatFinalPercent(summary.topResult)}</div>
-            <div className="text-[11px] text-slate-400">{formatFinalScore(summary.topResult)}</div>
-          </div>
         </div>
-      )}
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-xs font-medium text-slate-600 mr-1">Show</span>
+          {outcomeChips.map(chip => (
+            <button
+              key={chip.id}
+              type="button"
+              onClick={() => { setOutcomeFilter(chip.id); setActiveTab('results'); }}
+              aria-pressed={outcomeFilter === chip.id}
+              className={`px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${
+                outcomeFilter === chip.id ? chip.active : 'border-slate-200 bg-white text-slate-600 hover:bg-slate-50'
+              }`}
+            >
+              {chip.label} <span className="font-normal tabular-nums">{outcomeCounts[chip.id]}</span>
+            </button>
+          ))}
+          {earlierCount > 0 && (
+            <label className="ml-auto flex items-center gap-2 text-xs text-slate-600 cursor-pointer select-none" title="A student's result is their latest attempt. Tick to list their earlier attempts too.">
+              <input type="checkbox" checked={showEarlier} onChange={e => setShowEarlier(e.target.checked)} />
+              Also list {earlierCount} earlier attempt{earlierCount === 1 ? '' : 's'}
+            </label>
+          )}
+          {filtersActive && (
+            <button type="button" onClick={clearFilters} className={`text-xs font-medium text-[var(--lsc-primary)] hover:underline ${earlierCount > 0 ? '' : 'ml-auto'}`}>
+              Clear filters
+            </button>
+          )}
+        </div>
+      </div>
 
-      {/* ---- Section tabs: keep the dense page organized ---- */}
-      <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200 w-full sm:w-auto sm:inline-flex">
-        {([
-          { id: 'results', label: 'Results', icon: <ClipboardList size={15} /> },
-          { id: 'analytics', label: 'Question Analytics', icon: <BarChart3 size={15} /> },
-          { id: 'report', label: 'Enterprise Report', icon: <GraduationCap size={15} /> },
-        ] as const).map(tab => (
+      {/* ---- At a glance: follows the exam / student / search filters ---- */}
+      <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+        <StatTile icon={<Users size={16} />} label="Students" value={summary.students}
+          sub={`${summary.attempts} attempt${summary.attempts === 1 ? '' : 's'}`} tone="primary" />
+        <StatTile icon={<TrendingUp size={16} />} label="Pass rate" value={summary.passRate === null ? '—' : `${summary.passRate}%`}
+          sub={`${summary.passed} passed · ${summary.failed} failed`} tone="success" />
+        <StatTile icon={<Award size={16} />} label="Average score" value={summary.avgPercent === null ? '—' : `${summary.avgPercent}%`}
+          sub="of final results" tone="neutral" />
+        <StatTile icon={<Pencil size={16} />} label="Pending grading" value={summary.pending}
+          sub={summary.pending > 0 ? 'waiting for marks' : 'all marked'} tone={summary.pending > 0 ? 'warm' : 'neutral'} />
+        <StatTile icon={<Ban size={16} />} label="Terminated" value={summary.terminated}
+          sub={summary.terminated > 0 ? 'recorded as fail' : 'none'} tone={summary.terminated > 0 ? 'danger' : 'neutral'} />
+        <StatTile icon={<ShieldAlert size={16} />} label="Violations" value={summary.violations}
+          sub={summary.violations > 0 ? 'incidents flagged' : 'none flagged'} tone={summary.violations > 0 ? 'warm' : 'neutral'} />
+      </div>
+
+      {/* ---- Sections ---- */}
+      <div className="flex items-center gap-1 p-1 rounded-xl bg-slate-100 border border-slate-200 w-full sm:w-auto sm:inline-flex overflow-x-auto" role="tablist" aria-label="Results sections">
+        {tabs.map(tab => (
           <button
             key={tab.id}
+            type="button"
+            role="tab"
+            aria-selected={activeTab === tab.id}
             onClick={() => setActiveTab(tab.id)}
             className={`flex-1 sm:flex-none flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-lg text-sm font-medium transition-colors ${
               activeTab === tab.id
                 ? 'bg-white text-[var(--lsc-primary-700)] shadow-sm'
-                : 'text-slate-500 hover:text-slate-800'
+                : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             {tab.icon}
             <span className="whitespace-nowrap">{tab.label}</span>
+            {tab.count !== undefined && (
+              <span className={`text-[11px] tabular-nums px-1.5 py-0.5 rounded-full ${activeTab === tab.id ? 'bg-[var(--lsc-primary-50)] text-[var(--lsc-primary-700)]' : 'bg-slate-200 text-slate-600'}`}>
+                {tab.count}
+              </span>
+            )}
           </button>
         ))}
       </div>
 
-      {activeTab === 'report' && (
-      <div className="lsc-panel overflow-hidden">
-        <div className="p-4 lsc-panel-header flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div>
-            <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-              <BarChart3 size={16} className="text-[var(--lsc-primary)]" /> Enterprise Reports
-            </div>
-            <div className="text-xs text-slate-500 mt-1">
-              Batch-wise, student-wise, exam-wise, and violation analytics for compliance review.
-            </div>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1.5">
-              <label htmlFor="report-from-date" className="text-[11px] font-medium text-slate-500">From</label>
-              <input
-                id="report-from-date"
-                type="date"
-                value={reportFromDate}
-                max={reportToDate || undefined}
-                onChange={e => setReportFromDate(e.target.value)}
-                className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs outline-none bg-white"
-              />
-              <label htmlFor="report-to-date" className="text-[11px] font-medium text-slate-500">To</label>
-              <input
-                id="report-to-date"
-                type="date"
-                value={reportToDate}
-                min={reportFromDate || undefined}
-                onChange={e => setReportToDate(e.target.value)}
-                className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs outline-none bg-white"
-              />
-            </div>
-            <button
-              onClick={handleApplyReportDateFilter}
-              disabled={reportLoading || (!reportFromDate && !reportToDate)}
-              className="px-3 py-2 rounded-lg border border-[var(--lsc-primary-50)] bg-[var(--lsc-primary-50)] text-xs font-semibold text-[var(--lsc-primary-700)] hover:bg-[var(--lsc-primary-50)]/70 disabled:opacity-50"
-            >
-              Apply
-            </button>
-            {(reportFromDate || reportToDate) && (
-              <button
-                onClick={handleClearReportDateFilter}
-                disabled={reportLoading}
-                className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-500 hover:bg-slate-50 disabled:opacity-50"
-              >
-                Clear
-              </button>
-            )}
-            <button
-              onClick={() => loadEnterpriseReport()}
-              disabled={reportLoading}
-              className="px-3 py-2 rounded-lg border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-            >
-              {reportLoading ? 'Refreshing...' : 'Refresh Report'}
-            </button>
-          </div>
-        </div>
-        {report?.dateFilter && (
-          <div className="px-4 pt-3 text-[11px] text-slate-500">
-            Showing exams and students with activity from <strong>{report.dateFilter.from}</strong> to <strong>{report.dateFilter.to}</strong>.
-          </div>
-        )}
-        {!report && (
-          <div className="p-5 text-sm text-slate-400">
-            {reportLoading ? 'Loading enterprise report...' : 'No report data available yet.'}
-          </div>
-        )}
-        {report && (
-          <div className="p-4 space-y-5">
-            <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-              <ReportMetric label="Sessions" value={report.summary.sessions} />
-              <ReportMetric label="Completion" value={`${report.summary.completionRate}%`} />
-              <ReportMetric label="Pass Rate" value={`${report.summary.passRate}%`} />
-              <ReportMetric label="Violations" value={report.summary.violations} tone={report.summary.violations > 0 ? 'danger' : 'neutral'} />
-            </div>
-
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
-              <ReportTable
-                title="Batch-wise Report"
-                empty="No batches found."
-                headers={['Batch', 'Students', 'Attempts', 'Pass', 'Violations']}
-                rows={report.byBatch.map(row => [
-                  row.name,
-                  String(row.students),
-                  String(row.attempts),
-                  `${row.passRate}%`,
-                  String(row.violations),
-                ])}
-              />
-              <ReportTable
-                title="Exam-wise Report"
-                empty="No exams found."
-                headers={['Exam', 'Status', 'Attempts', 'Avg', 'Violations']}
-                rows={report.byExam.map(row => [
-                  row.title,
-                  row.status,
-                  String(row.attempts),
-                  `${row.avgPercent}%`,
-                  String(row.violations),
-                ])}
-              />
-            </div>
-
-            <div className="grid grid-cols-1 xl:grid-cols-[1fr_1.2fr] gap-5">
-              <div className="rounded-lg border border-slate-200 p-4">
-                <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-                  <ShieldAlert size={15} className="text-[#d93025]" /> Violation Types
-                </div>
-                <div className="mt-3 space-y-2">
-                  {report.violationsByType.length === 0 && (
-                    <div className="text-xs text-slate-400">No violations recorded.</div>
-                  )}
-                  {report.violationsByType.map(item => {
-                    const max = Math.max(1, ...report.violationsByType.map(v => v.count));
-                    return (
-                      <div key={item.type} className="grid grid-cols-[120px_1fr_32px] items-center gap-2 text-xs">
-                        <span className="text-slate-600 truncate">{item.type.replace(/_/g, ' ')}</span>
-                        <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
-                          <div
-                            className="h-full rounded-full bg-[var(--lsc-primary)]"
-                            style={{ width: `${Math.max(5, (item.count / max) * 100)}%` }}
-                          />
-                        </div>
-                        <span className="font-semibold text-slate-800 text-right">{item.count}</span>
-                      </div>
-                    );
-                  })}
-                </div>
+      {activeTab === 'results' && (
+        <>
+          {summary.top && outcomeFilter === 'ALL' && summary.finals > 1 && (
+            <div className="lsc-panel px-4 py-3 flex items-center gap-3">
+              <div className="w-9 h-9 rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center shrink-0">
+                <Trophy size={17} className="text-amber-500" />
               </div>
-              <ReportTable
-                title="Highest Risk Students"
-                empty="No student activity yet."
-                headers={['Student', 'Batch', 'Attempts', 'Avg', 'Violations']}
-                rows={report.byStudent.map(row => [
-                  row.name,
-                  row.batch || '-',
-                  String(row.attempts),
-                  `${row.avgPercent}%`,
-                  String(row.violations),
-                ])}
-              />
-            </div>
-
-            <ReportTable
-              title="Recent Student Feedback"
-              empty="No feedback submitted yet."
-              headers={['Student', 'Batch', 'Exam', 'Rating', 'Comment']}
-              rows={feedback.map(item => [
-                item.studentName || item.studentId,
-                item.batch || '-',
-                item.examTitle || item.examId,
-                `${item.rating}/5`,
-                item.comment || '-',
-              ])}
-            />
-          </div>
-        )}
-      </div>
-      )}
-
-      {activeTab === 'analytics' && (
-        <div className="lsc-panel overflow-hidden">
-          <div className="p-4 lsc-panel-header flex items-center justify-between">
-            <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-              <BarChart3 size={16} className="text-[var(--lsc-primary)]" /> Question Analytics
-            </div>
-            <div className="text-xs text-slate-500">
-              {selectedExamId === 'ALL' ? 'Select an exam to view' : (exams.find(e => e.id === selectedExamId)?.title || selectedExamId)}
-            </div>
-          </div>
-          <div className="p-4">
-            {selectedExamId === 'ALL' && (
-              <div className="flex flex-col items-center justify-center py-12 text-center">
-                <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center mb-3">
-                  <BarChart3 size={22} className="text-slate-400" />
-                </div>
-                <div className="text-sm font-medium text-slate-600">Pick an exam to see per-question analytics</div>
-                <div className="text-xs text-slate-400 mt-1">Correct rate, difficulty, discrimination and average time for every question.</div>
-                <select
-                  value={selectedExamId}
-                  onChange={e => setSelectedExamId(e.target.value)}
-                  aria-label="Choose an exam for question analytics"
-                  className="mt-4 px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white max-w-xs"
+              <div className="min-w-0 flex-1">
+                <div className="text-xs text-slate-500">Top score</div>
+                <button
+                  type="button"
+                  onClick={() => summary.top && setSelectedSessionId(summary.top.sessionId)}
+                  className="text-sm font-semibold text-slate-900 truncate max-w-full text-left hover:text-[var(--lsc-primary-700)]"
                 >
-                  <option value="ALL">Choose an exam…</option>
-                  {exams.map(exam => (
-                    <option key={exam.id} value={exam.id}>{exam.title}</option>
-                  ))}
-                </select>
+                  {studentName(summary.top.studentId)}
+                  {showExamColumn && <span className="text-slate-500 font-normal"> · {examTitle(summary.top.examId)}</span>}
+                </button>
               </div>
-            )}
-            {selectedExamId !== 'ALL' && analyticsLoading && (
-              <div className="text-xs text-slate-400">Loading analytics...</div>
-            )}
-            {selectedExamId !== 'ALL' && !analyticsLoading && analytics.length === 0 && (
-              <div className="text-xs text-slate-400">No analytics data yet.</div>
-            )}
-            {selectedExamId !== 'ALL' && !analyticsLoading && analytics.length > 0 && (
-              <div className="lsc-table-wrap">
-                <table className="w-full text-left text-xs">
-                  <thead className="text-slate-500 uppercase tracking-wider">
-                    <tr>
-                      <th className="py-2 pr-4">Question</th>
-                      <th className="py-2 pr-4">Type</th>
-                      <th className="py-2 pr-4">Attempts</th>
-                      <th className="py-2 pr-4">Correct</th>
-                      <th className="py-2 pr-4">Difficulty</th>
-                      <th className="py-2 pr-4">Discrimination</th>
-                      <th className="py-2 pr-4">Avg Marks</th>
-                      <th className="py-2">Avg Time</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {analyticsPaging.pageItems.map(item => (
-                      <tr key={item.questionId} className="text-slate-700">
-                        <td className="py-2 pr-4 min-w-[260px]">
-                          <div className="font-medium text-slate-900">{item.questionText}</div>
-                          <div className="text-[10px] text-slate-400">Marks: {item.marks}</div>
-                        </td>
-                        <td className="py-2 pr-4">{item.questionType}</td>
-                        <td className="py-2 pr-4">{item.attempts}</td>
-                        <td className="py-2 pr-4">{formatRate(item.correctRate)}</td>
-                        <td className="py-2 pr-4">{formatRate(item.difficulty)}</td>
-                        <td className="py-2 pr-4">{item.discrimination.toFixed(2)}</td>
-                        <td className="py-2 pr-4">{item.avgAwardedMarks.toFixed(2)}</td>
-                        <td className="py-2">{formatSeconds(item.avgTimeSec)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="text-right shrink-0">
+                <div className="text-lg font-bold text-[var(--lsc-primary)] leading-tight">{percentText(summary.top)}</div>
+                <div className="text-[11px] text-slate-500">{scoreText(summary.top)}</div>
               </div>
-            )}
-            {selectedExamId !== 'ALL' && !analyticsLoading && analytics.length > 0 && (
-              <Pagination state={analyticsPaging} label="questions" className="-mx-4 -mb-4 mt-2" />
-            )}
-          </div>
-        </div>
-      )}
-
-      {activeTab === 'results' && notAttempted && (
-        <div className="lsc-panel overflow-hidden">
-          <button
-            onClick={() => setNotAttemptedOpen(o => !o)}
-            className="w-full p-4 flex items-center justify-between gap-3 text-left hover:bg-slate-50/60 transition-colors"
-            aria-expanded={notAttemptedOpen}
-          >
-            <div className="flex items-center gap-3 min-w-0">
-              <span className={`w-9 h-9 rounded-lg flex items-center justify-center shrink-0 ${notAttempted.list.length > 0 ? 'bg-amber-50 text-amber-600' : 'bg-teal-50 text-teal-600'}`}>
-                <UserX size={18} />
-              </span>
-              <div className="min-w-0">
-                <div className="text-sm font-semibold text-slate-800">
-                  Not Attempted
-                  <span className={`ml-2 text-xs font-bold px-2 py-0.5 rounded-full ${notAttempted.list.length > 0 ? 'bg-amber-100 text-amber-700' : 'bg-teal-100 text-teal-700'}`}>
-                    {notAttempted.list.length}
-                  </span>
-                </div>
-                <div className="text-[11px] text-slate-500 mt-0.5">
-                  {notAttempted.hasAssignments
-                    ? `${notAttempted.attemptedCount} of ${notAttempted.eligibleCount} assigned students attempted`
-                    : 'This exam has no student/batch assignments recorded'}
-                </div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              {notAttempted.list.length > 0 && (
-                <span
-                  role="button"
-                  tabIndex={0}
-                  onClick={(e) => { e.stopPropagation(); handleExportNotAttendedCsv(); }}
-                  onKeyDown={(e) => { if (e.key === 'Enter') { e.stopPropagation(); handleExportNotAttendedCsv(); } }}
-                  className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-white"
-                >
-                  <Download size={13} /> CSV
-                </span>
-              )}
-              <ChevronDown size={18} className={`text-slate-400 transition-transform ${notAttemptedOpen ? 'rotate-180' : ''}`} />
-            </div>
-          </button>
-          {notAttemptedOpen && (
-            <div className="border-t border-slate-200">
-              {notAttempted.list.length === 0 ? (
-                <div className="p-5 text-sm text-slate-500 flex items-center gap-2">
-                  <CheckCircle2 size={16} className="text-teal-500" />
-                  {notAttempted.hasAssignments
-                    ? 'Every assigned student has attempted this exam.'
-                    : 'No assignments recorded, so there is no pending list to show.'}
-                </div>
-              ) : (
-                <div className="max-h-[360px] overflow-y-auto lsc-table-wrap">
-                  <table className="w-full text-left text-xs">
-                    <thead className="sticky top-0 bg-slate-50 text-slate-500 uppercase tracking-wider">
-                      <tr>
-                        <th className="px-4 py-2 font-semibold">Student</th>
-                        <th className="px-4 py-2 font-semibold">Registration</th>
-                        <th className="px-4 py-2 font-semibold">Batch</th>
-                        <th className="px-4 py-2 font-semibold text-center">Face ID</th>
-                        <th className="px-4 py-2 font-semibold">Reason</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-100">
-                      {notAttemptedPaging.pageItems.map(s => {
-                        const reason = reasonFor(s.id);
-                        const isNoShow = reason.startsWith('No-show');
-                        return (
-                        <tr key={s.id} className="text-slate-700">
-                          <td className="px-4 py-2 font-medium text-slate-900">
-                            {s.fullName}
-                            {s.email && <div className="text-[10px] text-slate-400 font-normal truncate max-w-[200px]">{s.email}</div>}
-                          </td>
-                          <td className="px-4 py-2 text-slate-500">{s.registrationId || '—'}</td>
-                          <td className="px-4 py-2 text-slate-500">{s.batches.map(b => b.name).join(', ') || '—'}</td>
-                          <td className="px-4 py-2 text-center">
-                            {s.enrolled
-                              ? <span className="text-teal-600 text-[11px] font-semibold">Enrolled</span>
-                              : <span className="text-slate-400 text-[11px]">No</span>}
-                          </td>
-                          <td className="px-4 py-2">
-                            <span className={`inline-block text-[11px] font-medium px-2 py-0.5 rounded-full ${isNoShow ? 'bg-slate-100 text-slate-500' : 'bg-amber-50 text-amber-700 border border-amber-200'}`}>
-                              {reason}
-                            </span>
-                          </td>
-                        </tr>
-                      );})}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-              <Pagination state={notAttemptedPaging} label="students" />
             </div>
           )}
-        </div>
+
+          <div className="lsc-panel overflow-hidden">
+            <div className="lsc-table-wrap">
+              <table className="w-full text-left text-sm lsc-grid">
+                <thead>
+                  <tr>
+                    <SortTh label="Student" sortKey="student" sort={sort} onSort={toggleSort} className="pl-4" />
+                    {showExamColumn && <SortTh label="Exam" sortKey="exam" sort={sort} onSort={toggleSort} className="hidden lg:table-cell" />}
+                    <SortTh label="Result" sortKey="result" sort={sort} onSort={toggleSort} />
+                    <SortTh label="Score" sortKey="score" sort={sort} onSort={toggleSort} align="right" />
+                    <SortTh label="Violations" sortKey="violations" sort={sort} onSort={toggleSort} align="right" className="hidden md:table-cell" />
+                    <SortTh label="Started" sortKey="started" sort={sort} onSort={toggleSort} className="hidden sm:table-cell" />
+                    <SortTh label="Time taken" sortKey="time" sort={sort} onSort={toggleSort} align="right" className="hidden xl:table-cell" />
+                    {/* aria-label, not an sr-only span: an absolutely positioned child of a scrolling table widens the page on phones */}
+                    <th className="px-3 py-2.5 w-8 hidden sm:table-cell" aria-label="Open" />
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {loading && results.length === 0 && Array.from({ length: 6 }).map((_, i) => (
+                    <tr key={`skeleton-${i}`} aria-hidden="true">
+                      <td className="pl-4 pr-3 py-3" colSpan={8}><div className="h-4 rounded bg-slate-100 animate-pulse" style={{ width: `${70 - i * 6}%` }} /></td>
+                    </tr>
+                  ))}
+                  {resultPaging.pageItems.map(result => {
+                    const student = studentById.get(result.studentId);
+                    const outcome = outcomeOf(result);
+                    const tz = tzOf(result.examId);
+                    const violations = result.violationCount ?? 0;
+                    const open = selectedResult?.sessionId === result.sessionId;
+                    const label = `Open the result of ${student?.fullName || result.studentId}`;
+                    return (
+                      <tr
+                        key={result.sessionId}
+                        tabIndex={0}
+                        role="button"
+                        aria-label={label}
+                        onClick={() => setSelectedSessionId(result.sessionId)}
+                        onKeyDown={e => {
+                          if (e.key === 'Enter' || e.key === ' ') {
+                            e.preventDefault();
+                            setSelectedSessionId(result.sessionId);
+                          }
+                        }}
+                        className={`cursor-pointer outline-none focus-visible:bg-blue-50 ${open ? 'bg-blue-50/70' : ''}`}
+                      >
+                        {/* Narrower on phones so the result and the score fit without sideways scrolling. */}
+                        <td className="pl-4 pr-3 py-2.5 max-w-[150px] sm:max-w-[260px]">
+                          <div className="font-medium text-slate-900 truncate">{student?.fullName || result.studentId}</div>
+                          <div className="text-xs text-slate-500 truncate">
+                            {student?.registrationId || '—'}
+                            {showExamColumn && <span className="lg:hidden"> · {examTitle(result.examId)}</span>}
+                          </div>
+                        </td>
+                        {showExamColumn && (
+                          <td className="px-3 py-2.5 hidden lg:table-cell max-w-[260px]">
+                            <div className="text-slate-700 truncate" title={examTitle(result.examId)}>{examTitle(result.examId)}</div>
+                          </td>
+                        )}
+                        <td className="px-3 py-2.5">
+                          <OutcomeBadge outcome={outcome} />
+                          {(result.attemptCount || 1) > 1 && (
+                            <div className="text-[11px] text-slate-500 mt-1 whitespace-nowrap">
+                              Attempt {attemptText(result)}{isFinalAttempt(result) ? '' : ' · earlier'}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-2.5 text-right whitespace-nowrap">
+                          <div className="font-semibold text-slate-900 tabular-nums">{percentText(result)}</div>
+                          <div className="text-xs text-slate-500 tabular-nums">{scoreText(result)}</div>
+                        </td>
+                        <td className="px-3 py-2.5 text-right hidden md:table-cell">
+                          {violations > 0
+                            ? <span className="inline-block min-w-[28px] text-center px-2 py-0.5 rounded-full bg-amber-100 text-amber-800 text-xs font-semibold tabular-nums">{violations}</span>
+                            : <span className="text-slate-300">—</span>}
+                        </td>
+                        <td className="px-3 py-2.5 hidden sm:table-cell text-slate-600 whitespace-nowrap" title={timezoneName(tz)}>
+                          {shortWhen(result.startTime, tz)}
+                        </td>
+                        <td className="px-3 py-2.5 text-right hidden xl:table-cell text-slate-600 whitespace-nowrap tabular-nums">
+                          {timeTakenText(result) || '—'}
+                        </td>
+                        <td className="px-3 py-2.5 text-slate-300 hidden sm:table-cell"><ChevronRight size={16} aria-hidden="true" /></td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {/* With a load error and nothing loaded, the error bar above is the whole story — "No results
+                yet" next to it would contradict it. */}
+            {!loading && filteredResults.length === 0 && !(loadError && results.length === 0) && (
+              <EmptyState
+                icon={<ClipboardList size={22} className="text-slate-400" />}
+                title={results.length === 0 ? 'No results yet' : 'No results match these filters'}
+                text={results.length === 0
+                  ? 'Results appear here as soon as a student finishes an exam.'
+                  : 'Try another exam, student or result type.'}
+                action={filtersActive ? { label: 'Clear filters', onClick: clearFilters } : undefined}
+              />
+            )}
+            {filteredResults.length > 0 && <Pagination state={resultPaging} label="results" />}
+          </div>
+          {filteredResults.length > 0 && (
+            <p className="text-xs text-slate-500 -mt-2">
+              Click a row to open the answer sheet. Click a column heading to sort. Times are in each exam&rsquo;s own timezone.
+            </p>
+          )}
+        </>
       )}
 
-      {activeTab === 'results' && (
-      <div className="grid grid-cols-1 xl:grid-cols-[360px_1fr] gap-6">
-        <div className="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
-          <div className="p-4 border-b border-slate-200 bg-slate-50 space-y-3">
-            <div className="flex items-center justify-between">
-              <div className="text-sm font-semibold text-slate-800">Filters</div>
-              <span className="text-[11px] font-medium text-slate-400">{filteredResults.length} shown</span>
-            </div>
-            <div className="space-y-2">
+      {activeTab === 'notAttempted' && (
+        <div className="lsc-panel overflow-hidden">
+          {!selectedExam || !notAttempted ? (
+            <EmptyState
+              icon={<UserX size={22} className="text-slate-400" />}
+              title="Choose an exam to see who has not attempted it"
+              text="The list shows every student assigned to the exam who has no attempt, with the reason when we know it."
+            >
               <select
                 value={selectedExamId}
                 onChange={e => setSelectedExamId(e.target.value)}
-                aria-label="Filter by exam"
-                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
+                aria-label="Choose an exam"
+                className="mt-4 px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white max-w-xs w-full"
               >
-                <option value="ALL">All Exams</option>
+                <option value="ALL">Choose an exam…</option>
                 {exams.map(exam => (
                   <option key={exam.id} value={exam.id}>{exam.title}</option>
                 ))}
               </select>
-              <select
-                value={selectedStudentId}
-                onChange={e => setSelectedStudentId(e.target.value)}
-                aria-label="Filter by student"
-                className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
-              >
-                <option value="ALL">All Students</option>
-                {students.map(student => (
-                  <option key={student.id} value={student.id}>{student.fullName}</option>
-                ))}
-              </select>
-              <div className="flex items-center gap-1.5">
-                {(['ALL', 'COMPLETED', 'TERMINATED'] as const).map(s => (
-                  <button
-                    key={s}
-                    onClick={() => setStatusFilter(s)}
-                    aria-pressed={statusFilter === s}
-                    className={`flex-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold border transition-colors ${
-                      statusFilter === s
-                        ? (s === 'TERMINATED' ? 'border-rose-300 bg-rose-50 text-rose-700'
-                          : s === 'COMPLETED' ? 'border-teal-300 bg-teal-50 text-teal-700'
-                          : 'border-blue-300 bg-blue-50 text-blue-700')
-                        : 'border-slate-200 bg-white text-slate-500 hover:bg-slate-50'
-                    }`}
-                  >
-                    {s === 'ALL' ? 'All' : s === 'COMPLETED' ? 'Completed' : 'Terminated'}
+            </EmptyState>
+          ) : (
+            <>
+              <div className="p-4 lsc-panel-header flex flex-wrap items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-sm font-semibold text-slate-800">{selectedExam.title}</div>
+                  <div className="text-xs text-slate-500 mt-0.5">
+                    {notAttempted.hasAssignments
+                      ? `${notAttempted.attemptedCount} of ${notAttempted.eligible.length} assigned students have attempted · ${notAttempted.notAttempted.length} have not`
+                      : 'No students or batches are assigned to this exam, so there is no list to show.'}
+                  </div>
+                </div>
+                {notAttempted.notAttempted.length > 0 && (
+                  <button type="button" onClick={handleExportNotAttemptedCsv} className="px-3 py-1.5 lsc-button-ghost text-xs inline-flex items-center gap-1.5">
+                    <Download size={13} /> Download list (CSV)
                   </button>
-                ))}
+                )}
               </div>
-            </div>
-          </div>
-          <div className="p-4 space-y-3 max-h-[640px] overflow-y-auto">
-            {loading && (
-              <div className="text-xs text-slate-400">Loading results...</div>
-            )}
-            {!loading && filteredResults.length === 0 && (
-              <div className="text-xs text-slate-400">No results found.</div>
-            )}
-            {!loading && resultPaging.pageItems.map(result => {
-              const student = students.find(s => s.id === result.studentId);
-              const exam = exams.find(e => e.id === result.examId);
-              const active = selectedResult?.sessionId === result.sessionId;
-              const passBadge = getPassBadge(result);
-              return (
-                <button
-                  key={result.sessionId}
-                  onClick={() => setSelectedSessionId(result.sessionId)}
-                  className={`w-full text-left p-3 rounded-xl border transition-all ${
-                    active ? 'border-blue-300 bg-blue-50/60 shadow-sm' : 'border-slate-200 hover:bg-slate-50'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-3">
-                    <div className="min-w-0">
-                      <div className="text-sm font-semibold text-slate-900 truncate">{student?.fullName || result.studentId}</div>
-                      <div className="text-[11px] text-slate-500 truncate">{exam?.title || result.examId}</div>
-                    </div>
-                    <span className={`text-[10px] px-2 py-1 rounded-full border ${passBadge.tone}`}>
-                      {passBadge.label}
-                    </span>
-                  </div>
-                  <div className="mt-2 text-[11px] text-slate-500 flex justify-between">
-                    <span>
-                      Attempt {result.attemptIndex || 1}
-                      {result.attemptCount ? `/${result.attemptCount}` : ''}
-                    </span>
-                    <span>Score: {formatScore(result)}</span>
-                  </div>
-                  <div className="text-[10px] text-slate-400 flex justify-between mt-1">
-                    <span>Final: {formatFinalScore(result)}</span>
-                    <span>{formatFinalPercent(result)}</span>
-                  </div>
-                  {result.status === 'TERMINATED' && (
-                    <div className="mt-2 flex items-center flex-wrap gap-1.5">
-                      <span className="text-[9px] font-semibold px-1.5 py-0.5 rounded bg-rose-100 text-rose-700 border border-rose-200">
-                        TERMINATED
-                      </span>
-                      {typeof result.answeredCount === 'number' && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200">
-                          {result.answeredCount} attended
-                        </span>
-                      )}
-                      {(result.violationCount ?? 0) > 0 && (
-                        <span className="text-[9px] px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 border border-amber-200">
-                          {result.violationCount} violation{(result.violationCount ?? 0) === 1 ? '' : 's'}
-                        </span>
-                      )}
-                    </div>
-                  )}
-                  {result.status === 'TERMINATED' && result.terminationReason && (
-                    <div className="mt-1 text-[10px] text-rose-600/90 leading-snug line-clamp-2">
-                      {result.terminationReason}
-                    </div>
-                  )}
-                </button>
-              );
-            })}
-          </div>
-          <Pagination state={resultPaging} label="attempts" />
-        </div>
-
-        <div className="lsc-panel overflow-hidden">
-          {/* Wraps on narrow screens — the panel clips overflow, so a single row hid the export buttons. */}
-          <div className="p-4 lsc-panel-header flex flex-wrap items-center justify-between gap-3">
-            <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">
-              <Award size={16} className="text-[var(--lsc-primary)]" /> Answer Sheet
-            </div>
-            <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-              {selectedResult && (
-                <div className="text-xs text-slate-500">
-                  Attempt {selectedResult.attemptIndex || 1}
-                  {selectedResult.attemptCount ? `/${selectedResult.attemptCount}` : ''} -
-                  Score {formatScore(selectedResult)} ({formatPercent(selectedResult)}) -
-                  Final {formatFinalScore(selectedResult)} ({formatFinalPercent(selectedResult)})
-                </div>
-              )}
-              {canManageResults && selectedResult && !editMode && (
-                <button
-                  onClick={() => {
-                    setDraftMarks(buildDraftMarks(selectedResult));
-                    setEditMode(true);
-                  }}
-                  className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50"
-                >
-                  Regrade
-                </button>
-              )}
-              {canManageResults && selectedResult && editMode && (
-                <div className="flex items-center gap-2">
-                  <button
-                    onClick={() => {
-                      setDraftMarks(buildDraftMarks(selectedResult));
-                      setEditMode(false);
-                    }}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    onClick={handleSaveRegrade}
-                    disabled={saving}
-                    className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50"
-                  >
-                    {saving ? 'Saving...' : 'Save'}
-                  </button>
-                </div>
-              )}
-              <button
-                onClick={handleExportAnswerSheet}
-                disabled={!selectedResult}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50 disabled:hover:bg-transparent"
-              >
-                Export Answer Sheet
-              </button>
-              <button
-                onClick={handleExportAnswerSheetPdf}
-                disabled={!selectedResult}
-                className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-50 disabled:hover:bg-transparent"
-              >
-                Export PDF
-              </button>
-              <button
-                onClick={() => selectedResult && handleExportStudentDossier(selectedResult.studentId)}
-                disabled={!selectedResult || dossierBusy}
-                title="Full proctoring dossier for this student"
-                className="px-2.5 py-1.5 rounded-lg border border-[var(--lsc-primary-50)] bg-[var(--lsc-primary-50)] text-xs text-[var(--lsc-primary-700)] font-medium hover:bg-[var(--lsc-primary-50)] disabled:opacity-50"
-              >
-                {dossierBusy ? 'Building…' : 'Student Dossier'}
-              </button>
-              {canManageResults && selectedResult && selectedResult.finalPassed && exams.find(e => e.id === selectedResult.examId)?.certificateEnabled && (
-                <button
-                  onClick={() => handleIssueCertificate(selectedResult.sessionId)}
-                  disabled={certBusy}
-                  title="Issue a certificate for this result on demand"
-                  className="px-2.5 py-1.5 rounded-lg border border-emerald-200 bg-emerald-50 text-xs text-emerald-700 font-medium hover:bg-emerald-100 disabled:opacity-50"
-                >
-                  {certBusy
-                    ? 'Issuing…'
-                    : certStatus[selectedResult.sessionId]
-                      ? `Certificate: ${certStatus[selectedResult.sessionId]}`
-                      : 'Issue Certificate'}
-                </button>
-              )}
-            </div>
-          </div>
-          {!selectedResult && (
-            <div className="p-6 text-sm text-slate-400">Select a result to view the answer sheet.</div>
-          )}
-          {selectedResult && (
-            <div className="p-6 space-y-4 max-h-[640px] overflow-y-auto">
-              {selectedResult.status === 'TERMINATED' && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3">
-                  <div className="flex items-center gap-2 text-sm font-semibold text-rose-800">
-                    <ShieldAlert size={15} /> Attempt terminated — recorded as FAIL
-                  </div>
-                  {selectedResult.terminationReason && (
-                    <div className="mt-1 text-xs text-rose-700">{selectedResult.terminationReason}</div>
-                  )}
-                  <div className="mt-2 flex flex-wrap gap-2 text-[11px]">
-                    {typeof selectedResult.answeredCount === 'number' && (
-                      <span className="px-2 py-0.5 rounded-full bg-white border border-rose-200 text-rose-700">
-                        {selectedResult.answeredCount} questions attended (scored below)
-                      </span>
-                    )}
-                    <span className="px-2 py-0.5 rounded-full bg-white border border-amber-200 text-amber-700">
-                      {selectedResult.violationCount ?? 0} violation{(selectedResult.violationCount ?? 0) === 1 ? '' : 's'} logged
-                    </span>
-                  </div>
-                </div>
-              )}
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                <div className="border border-slate-200 rounded-lg p-3">
-                  <div className="text-[11px] uppercase tracking-widest text-slate-400">Student</div>
-                  <div className="text-sm font-semibold text-slate-900 mt-1">
-                    {students.find(s => s.id === selectedResult.studentId)?.fullName || selectedResult.studentId}
-                  </div>
-                </div>
-                <div className="border border-slate-200 rounded-lg p-3">
-                  <div className="text-[11px] uppercase tracking-widest text-slate-400">Exam</div>
-                  <div className="text-sm font-semibold text-slate-900 mt-1">
-                    {exams.find(e => e.id === selectedResult.examId)?.title || selectedResult.examId}
-                  </div>
-                </div>
-                <div className="border border-slate-200 rounded-lg p-3">
-                  <div className="text-[11px] uppercase tracking-widest text-slate-400">Status</div>
-                  <div className="text-sm font-semibold text-slate-900 mt-1">
-                    {selectedResult.status}
-                  </div>
-                </div>
-              </div>
-
-              {editMode && (
-                <div className="border border-slate-200 rounded-lg p-3 grid grid-cols-1 md:grid-cols-[1fr_2fr] gap-3">
-                  <div>
-                    <label htmlFor="regrade-grader" className="text-[11px] uppercase tracking-widest text-slate-400">Graded By</label>
-                    <input
-                      id="regrade-grader"
-                      type="text"
-                      className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none"
-                      value={graderName}
-                      onChange={e => setGraderName(e.target.value)}
-                      placeholder="Admin name"
-                    />
-                  </div>
-                  <div>
-                    <label htmlFor="regrade-note" className="text-[11px] uppercase tracking-widest text-slate-400">Regrade Note</label>
-                    <input
-                      id="regrade-note"
-                      type="text"
-                      className="mt-1 w-full px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none"
-                      value={gradeNote}
-                      onChange={e => setGradeNote(e.target.value)}
-                      placeholder="Reason or notes for this change"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {selectedResult.answers.length === 0 && (
-                <div className="text-sm text-slate-400">No answers recorded for this session.</div>
-              )}
-
-              {selectedResult.answers.map((answer, idx) => {
-                // MCQ / True-False / Yes-No all store a single option index, so all three render as
-                // the option list. Every other type stores its response in answer_json (or as a
-                // scalar), which only formatResultAnswer knows how to read — answerText alone is
-                // empty for them, which used to show "No response provided." for answered questions.
-                const isOptionType = answer.questionType === QuestionType.MCQ
-                  || answer.questionType === QuestionType.TRUE_FALSE
-                  || answer.questionType === QuestionType.YES_NO;
-                const isMcq = isOptionType && Array.isArray(answer.options) && answer.options.length > 0;
-                const isManual = isManualGraded(answer.questionType);
-                const formatted = isMcq ? null : formatResultAnswer(answer);
-                const responseText = formatted && formatted.answerText && formatted.answerText !== '—'
-                  ? formatted.answerText
-                  : 'No response provided.';
-                const correctText = formatted && !isManual && formatted.correctText !== '—' ? formatted.correctText : '';
-                const selectedIdx = answer.answerOptionIndex;
-                const correctIdx = answer.correctOptionIndex;
-                // Only manually graded (free-text) questions can be "Pending"; an unanswered
-                // auto-graded question simply scored nothing.
-                const awardedText = answer.awardedMarks === null || answer.awardedMarks === undefined
-                  ? (isManual ? 'Pending' : '0')
-                  : `${answer.awardedMarks}`;
-                const timeLabel = answer.timeSpentSec !== null && answer.timeSpentSec !== undefined
-                  ? formatSeconds(answer.timeSpentSec)
-                  : '-';
-                return (
-                  <div key={`${answer.questionId}-${idx}`} className="border border-slate-200 rounded-xl p-4">
-                    <div className="flex items-start justify-between gap-3">
-                      <div>
-                        <div className="text-[11px] uppercase tracking-widest text-slate-400">Question {idx + 1}</div>
-                        <div className="text-sm font-semibold text-slate-900 mt-1">{answer.questionText}</div>
-                      </div>
-                      <div className="text-xs text-slate-500 whitespace-nowrap">
-                        {editMode ? (
-                          <div className="flex items-center gap-2">
-                            <span className="text-slate-500">Marks</span>
-                            <input
-                              type="number"
-                              min="0"
-                              max={answer.marks}
-                              aria-label={`Marks for question ${idx + 1} (out of ${answer.marks})`}
-                              className="w-20 px-2 py-1 border border-slate-200 rounded text-xs outline-none"
-                              value={draftMarks[answer.questionId] ?? ''}
-                              onChange={e => setDraftMarks(prev => ({ ...prev, [answer.questionId]: e.target.value }))}
-                              placeholder="0"
-                            />
-                            <span className="text-slate-400">/ {answer.marks}</span>
-                            <span className="text-slate-400">| Time: {timeLabel}</span>
-                          </div>
-                        ) : (
-                          <>Marks: {awardedText} / {answer.marks} | Time: {timeLabel}</>
-                        )}
-                      </div>
-                    </div>
-
-                    {isMcq && answer.options && (
-                      <div className="mt-3 space-y-2">
-                        {answer.options.map((opt, optIdx) => {
-                          const isSelected = selectedIdx === optIdx;
-                          const isCorrect = correctIdx === optIdx;
+              {notAttempted.notAttempted.length === 0 ? (
+                <EmptyState
+                  icon={<CheckCircle2 size={22} className="text-teal-500" />}
+                  title={notAttempted.hasAssignments ? 'Everyone has attempted' : 'Nothing to show'}
+                  text={notAttempted.hasAssignments
+                    ? 'Every student assigned to this exam has at least one attempt.'
+                    : 'Assign students or batches to this exam on the Exams page.'}
+                />
+              ) : (
+                <>
+                  <div className="lsc-table-wrap">
+                    <table className="w-full text-left text-sm lsc-grid">
+                      <thead>
+                        <tr>
+                          <th className="pl-4 pr-3 py-2.5">Student</th>
+                          <th className="px-3 py-2.5">Registration ID</th>
+                          <th className="px-3 py-2.5 hidden md:table-cell">Batch</th>
+                          <th className="px-3 py-2.5 hidden lg:table-cell">Mobile</th>
+                          <th className="px-3 py-2.5 hidden sm:table-cell">Face ID</th>
+                          <th className="px-3 py-2.5">Why no attempt</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {notAttemptedPaging.pageItems.map(s => {
+                          const reason = reasonFor(s.id);
+                          const isNoShow = reason.startsWith('No-show');
                           return (
-                            <div
-                              key={optIdx}
-                              className={`flex items-center justify-between text-sm px-3 py-2 rounded-lg border ${
-                                isCorrect
-                                  ? 'border-teal-200 bg-teal-50 text-teal-800'
-                                  : isSelected
-                                    ? 'border-rose-200 bg-rose-50 text-rose-700'
-                                    : 'border-slate-200 bg-white text-slate-600'
-                              }`}
-                            >
-                              <span>{opt}</span>
-                              <span className="text-[11px]">
-                                {isCorrect ? 'Correct' : isSelected ? 'Selected' : ''}
-                              </span>
-                            </div>
+                            <tr key={s.id} className="text-slate-700">
+                              <td className="pl-4 pr-3 py-2.5 max-w-[240px]">
+                                <div className="font-medium text-slate-900 truncate">{s.fullName}</div>
+                                <div className="text-xs text-slate-500 truncate">{s.email || 'No email on file'}</div>
+                              </td>
+                              <td className="px-3 py-2.5 text-slate-600">{s.registrationId || '—'}</td>
+                              <td className="px-3 py-2.5 text-slate-600 hidden md:table-cell">{s.batches.map(b => b.name).join(', ') || '—'}</td>
+                              <td className="px-3 py-2.5 text-slate-600 hidden lg:table-cell whitespace-nowrap">{s.mobile ? `+${s.mobile}` : '—'}</td>
+                              <td className="px-3 py-2.5 hidden sm:table-cell">
+                                {s.enrolled
+                                  ? <span className="text-teal-700 text-xs font-semibold">Enrolled</span>
+                                  : <span className="text-slate-500 text-xs">Not enrolled</span>}
+                              </td>
+                              <td className="px-3 py-2.5">
+                                <span className={`inline-block text-xs font-medium px-2 py-0.5 rounded-full ${isNoShow ? 'bg-slate-100 text-slate-600' : 'bg-amber-50 text-amber-800 border border-amber-200'}`}>
+                                  {reason}
+                                </span>
+                              </td>
+                            </tr>
                           );
                         })}
-                      </div>
-                    )}
-
-                    {!isMcq && (
-                      <div className="mt-3 border border-slate-200 rounded-lg p-3 bg-slate-50 text-sm text-slate-700 whitespace-pre-wrap break-words">
-                        {responseText}
-                      </div>
-                    )}
-                    {!isMcq && correctText && (
-                      <div className="mt-2 text-xs text-teal-700">
-                        <span className="font-semibold">Correct answer:</span> {correctText}
-                      </div>
-                    )}
-
-                    {answer.isCorrect !== null && answer.isCorrect !== undefined && (
-                      <div className="mt-3 flex items-center gap-2 text-xs">
-                        {answer.isCorrect ? (
-                          <span className="inline-flex items-center gap-1 text-teal-600">
-                            <CheckCircle2 size={12} /> Correct
-                          </span>
-                        ) : (
-                          <span className="inline-flex items-center gap-1 text-rose-600">
-                            <XCircle size={12} /> Incorrect
-                          </span>
-                        )}
-                      </div>
-                    )}
+                      </tbody>
+                    </table>
                   </div>
-                );
-              })}
+                  <Pagination state={notAttemptedPaging} label="students" />
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
 
-              <div className="border-t border-slate-200 pt-4">
-                <div className="text-sm font-semibold text-slate-800 mb-3">Regrade Audit Log</div>
-                {auditLoading && (
-                  <div className="text-xs text-slate-400">Loading audit logs...</div>
-                )}
-                {!auditLoading && auditLogs.length === 0 && (
-                  <div className="text-xs text-slate-400">No regrade activity yet.</div>
-                )}
-                {!auditLoading && auditLogs.length > 0 && (
-                  <div className="space-y-2">
-                    {auditLogs.map(log => (
-                      <div key={log.id} className="flex items-start justify-between gap-3 border border-slate-200 rounded-lg p-3 text-xs">
-                        <div>
-                          <div className="text-slate-700 font-semibold">
-                            {log.actor || 'Admin'} updated {log.questionId ? `Q:${log.questionId}` : 'session'}
-                          </div>
-                          <div className="text-slate-500 mt-1">
-                            {log.previousAwardedMarks ?? '-'}{' -> '}{log.newAwardedMarks ?? '-'} marks
-                          </div>
-                          {log.note && (
-                            <div className="text-slate-400 mt-1">Note: {log.note}</div>
-                          )}
-                        </div>
-                        <div className="text-slate-400 whitespace-nowrap">
-                          {new Date(log.createdAt).toLocaleString()}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                )}
+      {activeTab === 'analytics' && (
+        <div className="lsc-panel overflow-hidden">
+          {!selectedExam ? (
+            <EmptyState
+              icon={<BarChart3 size={22} className="text-slate-400" />}
+              title="Choose an exam to see how each question performed"
+              text="For every question: how many answered it correctly, how hard it was, and how long it took."
+            >
+              <select
+                value={selectedExamId}
+                onChange={e => setSelectedExamId(e.target.value)}
+                aria-label="Choose an exam for question analytics"
+                className="mt-4 px-3 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white max-w-xs w-full"
+              >
+                <option value="ALL">Choose an exam…</option>
+                {exams.map(exam => (
+                  <option key={exam.id} value={exam.id}>{exam.title}</option>
+                ))}
+              </select>
+            </EmptyState>
+          ) : (
+            <>
+              <div className="p-4 lsc-panel-header">
+                <div className="text-sm font-semibold text-slate-800">{selectedExam.title}</div>
+                <div className="text-xs text-slate-500 mt-0.5">
+                  Correct = share of answers that were right. Difficulty = share that were wrong. Discrimination = how well the question separates stronger from weaker candidates (higher is better).
+                </div>
               </div>
+              {analyticsLoading && <div className="p-5 text-sm text-slate-500">Loading question analytics…</div>}
+              {!analyticsLoading && analyticsError && (
+                <div className="p-4">
+                  <NoticeBar
+                    notice={{ tone: 'error', text: `Couldn't load question analytics. ${analyticsError}` }}
+                    action={{ label: 'Retry', onClick: () => setAnalyticsReloadNonce(n => n + 1) }}
+                  />
+                </div>
+              )}
+              {!analyticsLoading && !analyticsError && analytics.length === 0 && (
+                <EmptyState
+                  icon={<BarChart3 size={22} className="text-slate-400" />}
+                  title="No analytics yet"
+                  text="Question analytics appear once students have answered this exam."
+                />
+              )}
+              {!analyticsLoading && analytics.length > 0 && (
+                <>
+                  <div className="lsc-table-wrap">
+                    <table className="w-full text-left text-sm lsc-grid">
+                      <thead>
+                        <tr>
+                          <th className="pl-4 pr-3 py-2.5">Question</th>
+                          <th className="px-3 py-2.5 hidden md:table-cell">Type</th>
+                          <th className="px-3 py-2.5 text-right">Answered</th>
+                          <th className="px-3 py-2.5 min-w-[130px]">Correct</th>
+                          <th className="px-3 py-2.5 text-right hidden sm:table-cell">Difficulty</th>
+                          <th className="px-3 py-2.5 text-right hidden lg:table-cell">Discrimination</th>
+                          <th className="px-3 py-2.5 text-right hidden lg:table-cell">Avg marks</th>
+                          <th className="px-3 py-2.5 text-right pr-4">Avg time</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {analyticsPaging.pageItems.map(item => {
+                          const pct = Math.round((Number(item.correctRate) || 0) * 100);
+                          return (
+                            <tr key={item.questionId} className="text-slate-700 align-top">
+                              <td className="pl-4 pr-3 py-2.5 min-w-[260px]">
+                                <div className="font-medium text-slate-900 break-words">{item.questionText}</div>
+                                <div className="text-xs text-slate-500">{item.marks} mark{item.marks === 1 ? '' : 's'}</div>
+                              </td>
+                              <td className="px-3 py-2.5 hidden md:table-cell text-slate-600 whitespace-nowrap">{questionTypeLabel(item.questionType)}</td>
+                              <td className="px-3 py-2.5 text-right tabular-nums">{item.attempts}</td>
+                              <td className="px-3 py-2.5">
+                                <div className="flex items-center gap-2">
+                                  <div className="h-1.5 flex-1 rounded-full bg-slate-100 overflow-hidden" aria-hidden="true">
+                                    <div className={`h-full rounded-full ${pct >= 70 ? 'bg-teal-500' : pct >= 40 ? 'bg-amber-500' : 'bg-rose-500'}`} style={{ width: `${pct}%` }} />
+                                  </div>
+                                  <span className="tabular-nums font-medium w-10 text-right">{pct}%</span>
+                                </div>
+                              </td>
+                              <td className="px-3 py-2.5 text-right tabular-nums hidden sm:table-cell">{formatRate(item.difficulty)}</td>
+                              <td className="px-3 py-2.5 text-right tabular-nums hidden lg:table-cell">{Number(item.discrimination || 0).toFixed(2)}</td>
+                              <td className="px-3 py-2.5 text-right tabular-nums hidden lg:table-cell">{Number(item.avgAwardedMarks || 0).toFixed(2)}</td>
+                              <td className="px-3 py-2.5 text-right tabular-nums pr-4">{formatSeconds(item.avgTimeSec)}</td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                  <Pagination state={analyticsPaging} label="questions" />
+                </>
+              )}
+            </>
+          )}
+        </div>
+      )}
+
+      {activeTab === 'report' && (
+        <div className="lsc-panel overflow-hidden">
+          <div className="p-4 lsc-panel-header flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+            <div>
+              <div className="text-sm font-semibold text-slate-800">Whole organisation</div>
+              <div className="text-xs text-slate-500 mt-0.5">
+                Every exam, batch and student together. This section has its own dates and does not follow the filters above.
+              </div>
+            </div>
+            <div className="flex flex-wrap items-end gap-2">
+              <div>
+                <label htmlFor="report-from-date" className="block text-[11px] font-medium text-slate-600 mb-1">From</label>
+                <input
+                  id="report-from-date"
+                  type="date"
+                  value={reportFromDate}
+                  max={reportToDate || undefined}
+                  onChange={e => setReportFromDate(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs outline-none bg-white"
+                />
+              </div>
+              <div>
+                <label htmlFor="report-to-date" className="block text-[11px] font-medium text-slate-600 mb-1">To</label>
+                <input
+                  id="report-to-date"
+                  type="date"
+                  value={reportToDate}
+                  min={reportFromDate || undefined}
+                  onChange={e => setReportToDate(e.target.value)}
+                  className="px-2 py-1.5 border border-slate-200 rounded-lg text-xs outline-none bg-white"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => loadOverallReport(reportFromDate, reportToDate)}
+                disabled={reportLoading || (!reportFromDate && !reportToDate)}
+                className="px-3 py-1.5 lsc-button-ghost text-xs"
+              >
+                {reportLoading ? 'Loading…' : 'Apply dates'}
+              </button>
+              {(reportFromDate || reportToDate) && (
+                <button
+                  type="button"
+                  onClick={() => { setReportFromDate(''); setReportToDate(''); loadOverallReport('', ''); }}
+                  disabled={reportLoading}
+                  className="px-3 py-1.5 lsc-button-ghost text-xs"
+                >
+                  All dates
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={handleExportOverallReport}
+                disabled={!report}
+                className="px-3 py-1.5 lsc-button-primary text-xs inline-flex items-center gap-1.5"
+              >
+                <Printer size={13} /> Download PDF
+              </button>
+            </div>
+          </div>
+          {report?.dateFilter && (
+            <div className="px-4 pt-3 text-xs text-slate-600">
+              Showing activity from <strong>{report.dateFilter.from}</strong> to <strong>{report.dateFilter.to}</strong>.
+            </div>
+          )}
+          {!report && (
+            <div className="p-5 text-sm text-slate-500">
+              {reportLoading ? 'Loading the overall report…' : 'No report data is available yet.'}
+            </div>
+          )}
+          {report && (
+            <div className="p-4 space-y-5">
+              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+                <ReportMetric label="Sessions" value={report.summary.sessions} />
+                <ReportMetric label="Completion" value={`${report.summary.completionRate}%`} />
+                <ReportMetric label="Pass rate" value={`${report.summary.passRate}%`} />
+                <ReportMetric label="Violations" value={report.summary.violations} tone={report.summary.violations > 0 ? 'danger' : 'neutral'} />
+              </div>
+              <p className="text-xs text-slate-500 -mt-2">
+                This section counts every attempt: pass rate and average score are over completed attempts, and terminated attempts are counted separately.
+                The Results section counts each student once (their latest attempt, a terminated one being a fail), so its figures can differ.
+              </p>
+
+              <div className="grid grid-cols-1 xl:grid-cols-2 gap-5">
+                <ReportTable
+                  title="By batch"
+                  empty="No batches found."
+                  headers={['Batch', 'Students', 'Attempts', 'Pass rate', 'Violations']}
+                  rows={report.byBatch.map(row => [row.name, String(row.students), String(row.attempts), `${row.passRate}%`, String(row.violations)])}
+                />
+                <ReportTable
+                  title="By exam"
+                  empty="No exams found."
+                  headers={['Exam', 'Status', 'Attempts', 'Avg score', 'Violations']}
+                  rows={report.byExam.map(row => [row.title, row.status, String(row.attempts), `${row.avgPercent}%`, String(row.violations)])}
+                />
+              </div>
+
+              <div className="grid grid-cols-1 xl:grid-cols-[1fr_1.2fr] gap-5">
+                <div className="rounded-lg border border-slate-200 p-4">
+                  <div className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+                    <ShieldAlert size={15} className="text-[#d93025]" /> Violations by type
+                  </div>
+                  <div className="mt-3 space-y-2">
+                    {report.violationsByType.length === 0 && (
+                      <div className="text-xs text-slate-500">No violations recorded.</div>
+                    )}
+                    {report.violationsByType.map(item => {
+                      const max = Math.max(1, ...report.violationsByType.map(v => v.count));
+                      return (
+                        <div key={item.type} className="grid grid-cols-[140px_1fr_32px] items-center gap-2 text-xs">
+                          <span className="text-slate-600 truncate" title={violationLabel(item.type)}>{violationLabel(item.type)}</span>
+                          <div className="h-2 rounded-full bg-slate-100 overflow-hidden">
+                            <div className="h-full rounded-full bg-[var(--lsc-primary)]" style={{ width: `${Math.max(5, (item.count / max) * 100)}%` }} />
+                          </div>
+                          <span className="font-semibold text-slate-800 text-right tabular-nums">{item.count}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+                <ReportTable
+                  title="Students with most violations"
+                  empty="No student activity yet."
+                  headers={['Student', 'Batch', 'Attempts', 'Avg score', 'Violations']}
+                  rows={report.byStudent.map(row => [row.name, row.batch || '-', String(row.attempts), `${row.avgPercent}%`, String(row.violations)])}
+                />
+              </div>
+
+              <ReportTable
+                title="Student feedback"
+                empty="No feedback in this period."
+                headers={['Student', 'Batch', 'Exam', 'Rating', 'Comment']}
+                rows={scopedFeedback.map(item => [
+                  item.studentName || item.studentId,
+                  item.batch || '-',
+                  item.examTitle || item.examId,
+                  `${item.rating}/5`,
+                  item.comment || '-',
+                ])}
+              />
             </div>
           )}
         </div>
-      </div>
+      )}
+
+    </div>
+
+      {/* Overlays sit outside the spaced column: its child margins would push a fixed layer down. */}
+      {renderPanel()}
+
+      {confirmAsk && (
+        <div className="fixed inset-0 z-[220] flex items-center justify-center bg-slate-900/40 p-4" role="alertdialog" aria-modal="true" aria-labelledby="results-confirm-title" aria-describedby="results-confirm-text">
+          <div className="w-full max-w-md rounded-2xl bg-white shadow-xl border border-slate-200 p-5 space-y-3">
+            <h3 id="results-confirm-title" className="text-base font-semibold text-slate-900">{confirmAsk.title}</h3>
+            <p id="results-confirm-text" className="text-sm text-slate-600">{confirmAsk.text}</p>
+            <div className="flex justify-end gap-2 pt-1">
+              <button type="button" onClick={() => setConfirmAsk(null)} className="px-4 py-2 lsc-button-ghost text-sm">Cancel</button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => { const ask = confirmAsk; setConfirmAsk(null); ask.onYes(); }}
+                className="px-4 py-2 lsc-button-primary text-sm"
+              >
+                {confirmAsk.action}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+};
+
+const OUTCOME_BADGE: Record<Outcome, { label: string; tone: string }> = {
+  PASS: { label: 'Pass', tone: 'bg-teal-100 text-teal-800 border-teal-200' },
+  FAIL: { label: 'Fail', tone: 'bg-rose-100 text-rose-700 border-rose-200' },
+  TERMINATED: { label: 'Terminated', tone: 'bg-rose-100 text-rose-700 border-rose-200' },
+  PENDING: { label: 'Pending', tone: 'bg-amber-100 text-amber-800 border-amber-200' },
+};
+
+const OutcomeBadge = ({ outcome }: { outcome: Outcome }) => {
+  const badge = OUTCOME_BADGE[outcome];
+  return (
+    <span className={`inline-flex items-center gap-1 text-xs font-semibold px-2 py-0.5 rounded-full border whitespace-nowrap ${badge.tone}`} title={OUTCOME_LABEL[outcome]}>
+      {outcome === 'PASS' && <CheckCircle2 size={12} aria-hidden="true" />}
+      {outcome === 'FAIL' && <XCircle size={12} aria-hidden="true" />}
+      {outcome === 'TERMINATED' && <Ban size={12} aria-hidden="true" />}
+      {badge.label}
+    </span>
+  );
+};
+
+const SortTh = ({ label, sortKey, sort, onSort, align = 'left', className = '' }: {
+  label: string;
+  sortKey: SortKey;
+  sort: { key: SortKey; dir: 'asc' | 'desc' };
+  onSort: (key: SortKey) => void;
+  align?: 'left' | 'right';
+  className?: string;
+}) => {
+  const active = sort.key === sortKey;
+  return (
+    <th
+      scope="col"
+      aria-sort={active ? (sort.dir === 'asc' ? 'ascending' : 'descending') : 'none'}
+      className={`px-3 py-2.5 ${align === 'right' ? 'text-right' : ''} ${className}`}
+    >
+      <button
+        type="button"
+        onClick={() => onSort(sortKey)}
+        className={`inline-flex items-center gap-1 uppercase tracking-[0.04em] font-semibold hover:text-slate-900 ${active ? 'text-slate-900' : ''}`}
+      >
+        {label}
+        {active
+          ? (sort.dir === 'asc' ? <ArrowUp size={12} aria-hidden="true" /> : <ArrowDown size={12} aria-hidden="true" />)
+          : <ArrowUpDown size={12} className="opacity-40" aria-hidden="true" />}
+      </button>
+    </th>
+  );
+};
+
+/** Type-to-find student filter: a plain dropdown is unusable with hundreds of students. */
+const StudentPicker = ({ students, value, onChange, labelledBy }: {
+  students: Student[];
+  value: string;
+  onChange: (id: string) => void;
+  labelledBy: string;
+}) => {
+  const [open, setOpen] = useState(false);
+  const [query, setQuery] = useState('');
+  const ref = useRef<HTMLDivElement>(null);
+  const selected = value === 'ALL' ? null : students.find(s => s.id === value) || null;
+  const LIMIT = 50;
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointer = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpen(false); };
+    document.addEventListener('mousedown', onPointer);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('mousedown', onPointer);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const matches = useMemo(() => {
+    const term = query.trim().toLowerCase();
+    if (!term) return students;
+    return students.filter(s =>
+      s.fullName.toLowerCase().includes(term)
+      || (s.registrationId || '').toLowerCase().includes(term)
+      || (s.email || '').toLowerCase().includes(term));
+  }, [students, query]);
+
+  const choose = (id: string) => {
+    onChange(id);
+    setOpen(false);
+    setQuery('');
+  };
+
+  return (
+    <div className="relative" ref={ref}>
+      <button
+        type="button"
+        id={`${labelledBy}-button`}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        aria-labelledby={`${labelledBy} ${labelledBy}-button`}
+        onClick={() => setOpen(o => !o)}
+        className="w-full px-3 py-2 border border-slate-200 rounded-lg text-sm bg-white flex items-center justify-between gap-2 text-left"
+      >
+        <span className={`truncate ${selected ? 'text-slate-900' : 'text-slate-700'}`}>
+          {selected ? `${selected.fullName}${selected.registrationId ? ` · ${selected.registrationId}` : ''}` : 'All students'}
+        </span>
+        <ChevronDown size={15} className="text-slate-400 shrink-0" aria-hidden="true" />
+      </button>
+      {open && (
+        <div className="lsc-menu absolute left-0 right-0 mt-1 z-30 p-2">
+          <div className="relative">
+            <Search className="absolute left-2.5 top-2.5 text-slate-400" size={14} aria-hidden="true" />
+            <input
+              type="search"
+              autoFocus
+              value={query}
+              onChange={e => setQuery(e.target.value)}
+              placeholder="Type a name or registration ID"
+              aria-label="Find a student"
+              className="w-full pl-8 pr-2 py-2 border border-slate-200 rounded-lg text-sm outline-none bg-white"
+            />
+          </div>
+          <ul role="listbox" aria-labelledby={labelledBy} className="mt-2 max-h-64 overflow-y-auto">
+            <li>
+              <button
+                type="button"
+                role="option"
+                aria-selected={value === 'ALL'}
+                onClick={() => choose('ALL')}
+                className={`w-full text-left px-3 py-2 rounded-lg text-sm hover:bg-slate-50 ${value === 'ALL' ? 'font-semibold text-[var(--lsc-primary-700)]' : 'text-slate-700'}`}
+              >
+                All students
+              </button>
+            </li>
+            {matches.slice(0, LIMIT).map(s => (
+              <li key={s.id}>
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={value === s.id}
+                  onClick={() => choose(s.id)}
+                  className={`w-full text-left px-3 py-2 rounded-lg hover:bg-slate-50 ${value === s.id ? 'bg-blue-50' : ''}`}
+                >
+                  <span className="block text-sm text-slate-900 truncate">{s.fullName}</span>
+                  <span className="block text-xs text-slate-500 truncate">{[s.registrationId, s.batches.map(b => b.name).join(', ')].filter(Boolean).join(' · ') || '—'}</span>
+                </button>
+              </li>
+            ))}
+            {matches.length === 0 && <li className="px-3 py-3 text-sm text-slate-500">No student matches &ldquo;{query}&rdquo;.</li>}
+            {matches.length > LIMIT && (
+              <li className="px-3 py-2 text-xs text-slate-500">Showing the first {LIMIT} of {matches.length}. Keep typing to narrow the list.</li>
+            )}
+          </ul>
+        </div>
       )}
     </div>
   );
 };
+
+const NOTICE_TONES: Record<'error' | 'success' | 'info', { box: string; icon: React.ReactNode }> = {
+  error: { box: 'bg-rose-50 border-rose-200 text-rose-800', icon: <AlertCircle size={16} className="shrink-0 mt-0.5" /> },
+  success: { box: 'bg-teal-50 border-teal-200 text-teal-800', icon: <CheckCircle2 size={16} className="shrink-0 mt-0.5" /> },
+  info: { box: 'bg-blue-50 border-blue-200 text-blue-800', icon: <Info size={16} className="shrink-0 mt-0.5" /> },
+};
+
+const NoticeBar = ({ notice, onClose, action }: {
+  notice: { tone: 'error' | 'success' | 'info'; text: string };
+  onClose?: () => void;
+  action?: { label: string; onClick: () => void };
+}) => {
+  const tone = NOTICE_TONES[notice.tone];
+  return (
+    <div role={notice.tone === 'error' ? 'alert' : 'status'} className={`flex items-start gap-2 px-3.5 py-3 rounded-lg border text-sm ${tone.box}`}>
+      {tone.icon}
+      <span className="flex-1 min-w-0 break-words">{notice.text}</span>
+      {action && (
+        <button type="button" onClick={action.onClick} className="font-semibold underline whitespace-nowrap">{action.label}</button>
+      )}
+      {onClose && (
+        <button type="button" onClick={onClose} aria-label="Dismiss" className="opacity-70 hover:opacity-100"><X size={15} /></button>
+      )}
+    </div>
+  );
+};
+
+const EmptyState = ({ icon, title, text, action, children }: {
+  icon: React.ReactNode;
+  title: string;
+  text: string;
+  action?: { label: string; onClick: () => void };
+  children?: React.ReactNode;
+}) => (
+  <div className="flex flex-col items-center justify-center py-12 px-4 text-center">
+    <div className="w-12 h-12 rounded-full bg-slate-100 flex items-center justify-center mb-3">{icon}</div>
+    <div className="text-sm font-semibold text-slate-700">{title}</div>
+    <div className="text-xs text-slate-500 mt-1 max-w-sm">{text}</div>
+    {action && (
+      <button type="button" onClick={action.onClick} className="mt-4 px-3 py-1.5 lsc-button-ghost text-xs">{action.label}</button>
+    )}
+    {children}
+  </div>
+);
+
+const PanelFact = ({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: 'warm' }) => (
+  <div className={`rounded-lg border p-3 ${tone === 'warm' ? 'border-amber-200 bg-amber-50/60' : 'border-slate-200'}`}>
+    <div className="text-[11px] font-medium text-slate-500">{label}</div>
+    <div className={`text-lg font-bold leading-tight mt-0.5 tabular-nums ${tone === 'warm' ? 'text-amber-800' : 'text-slate-900'}`}>{value}</div>
+    {sub && <div className="text-[11px] text-slate-500 mt-0.5 truncate" title={sub}>{sub}</div>}
+  </div>
+);
 
 const STAT_TONES: Record<string, { icon: string; value: string }> = {
   primary: { icon: 'bg-[var(--lsc-primary-50)] text-[var(--lsc-primary)]', value: 'text-slate-900' },
@@ -2842,20 +2282,20 @@ const StatTile = ({ icon, label, value, sub, tone = 'neutral' }: {
   const t = STAT_TONES[tone] || STAT_TONES.neutral;
   return (
     <div className="lsc-panel p-3.5 flex flex-col gap-2 h-full">
-      <div className="flex items-center justify-between">
-        <span className="text-[10px] font-semibold uppercase tracking-widest text-slate-400">{label}</span>
-        <span className={`w-7 h-7 rounded-lg flex items-center justify-center ${t.icon}`}>{icon}</span>
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-slate-500">{label}</span>
+        <span className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${t.icon}`}>{icon}</span>
       </div>
-      <div className={`text-2xl font-bold leading-none ${t.value}`}>{value}</div>
-      {sub && <div className="text-[11px] text-slate-400 truncate">{sub}</div>}
+      <div className={`text-2xl font-bold leading-none tabular-nums ${t.value}`}>{value}</div>
+      {sub && <div className="text-[11px] text-slate-500 truncate" title={sub}>{sub}</div>}
     </div>
   );
 };
 
 const ReportMetric = ({ label, value, tone = 'neutral' }: { label: string; value: React.ReactNode; tone?: 'neutral' | 'danger' }) => (
   <div className={`rounded-lg border p-3 ${tone === 'danger' ? 'border-orange-200 bg-orange-50' : 'border-slate-200 bg-white'}`}>
-    <div className="text-[10px] uppercase tracking-widest text-slate-400">{label}</div>
-    <div className={`mt-1 text-2xl font-semibold ${tone === 'danger' ? 'text-orange-700' : 'text-slate-900'}`}>{value}</div>
+    <div className="text-xs font-medium text-slate-500">{label}</div>
+    <div className={`mt-1 text-2xl font-semibold tabular-nums ${tone === 'danger' ? 'text-orange-700' : 'text-slate-900'}`}>{value}</div>
   </div>
 );
 
@@ -2880,18 +2320,18 @@ const ReportTable = ({
     <div className="rounded-lg border border-slate-200 overflow-hidden bg-white">
       <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-3">
         <span className="text-sm font-semibold text-slate-800">{title}</span>
-        {rows.length > 0 && <span className="text-[11px] text-slate-400">{rows.length} total</span>}
+        {rows.length > 0 && <span className="text-[11px] text-slate-500">{rows.length} total</span>}
       </div>
       {rows.length === 0 ? (
-        <div className="p-4 text-xs text-slate-400">{empty}</div>
+        <div className="p-4 text-xs text-slate-500">{empty}</div>
       ) : (
         <>
           <div className="lsc-table-wrap">
-            <table className="w-full text-left text-xs">
-              <thead className="bg-slate-50 text-slate-500 uppercase tracking-wider">
+            <table className="w-full text-left text-xs lsc-grid">
+              <thead>
                 <tr>
                   {headers.map(header => (
-                    <th key={header} className="px-3 py-2 font-semibold">{header}</th>
+                    <th key={header} className="px-3 py-2">{header}</th>
                   ))}
                 </tr>
               </thead>

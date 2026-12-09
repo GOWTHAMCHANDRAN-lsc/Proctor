@@ -23,7 +23,7 @@ import { ExamResult } from './components/student/ExamResult';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { UserRole, Exam, Student, ViolationLog, Question, ExamSession, CandidateResult } from './types';
 import { MOCK_EXAMS, MOCK_STUDENTS, MOCK_SESSIONS } from './services/mockStore';
-import { ArrowRight, KeyRound, AlertCircle, Clock } from 'lucide-react';
+import { ArrowRight, KeyRound, AlertCircle, Clock, ShieldX, CheckCircle2, Eye, EyeOff } from 'lucide-react';
 import { apiGet, apiPost, resetAuthExpiryGuard, getApiErrorMessage, ApiError } from './services/api';
 import { resolveExamTimezone, formatScheduleShort, formatTimeInZone, timezoneName } from './services/timezone';
 
@@ -437,6 +437,7 @@ const AdminAppInner: React.FC = () => {
   const [isAuthed, setIsAuthed] = useState(initialAuthed);
   const [adminEmail, setAdminEmail] = useState('');
   const [adminPassword, setAdminPassword] = useState('');
+  const [showAdminPassword, setShowAdminPassword] = useState(false);
   const [adminRole, setAdminRole] = useState<AdminConsoleRole>(initialRole);
   const [adminError, setAdminError] = useState('');
   const [adminLoading, setAdminLoading] = useState(false);
@@ -792,16 +793,29 @@ const AdminAppInner: React.FC = () => {
               </div>
               <div className="space-y-1.5">
                 <label htmlFor="admin-login-password" className="text-[13px] font-medium text-slate-700">Password</label>
-                <input
-                  id="admin-login-password"
-                  type="password"
-                  value={adminPassword}
-                  onChange={(e) => setAdminPassword(e.target.value)}
-                  className="w-full px-3.5 py-2.5 border border-slate-300 rounded-lg outline-none text-slate-800 bg-white placeholder:text-slate-400"
-                  placeholder="Enter your password"
-                  autoComplete="current-password"
-                  required
-                />
+                <div className="relative">
+                  <input
+                    id="admin-login-password"
+                    type={showAdminPassword ? 'text' : 'password'}
+                    value={adminPassword}
+                    onChange={(e) => setAdminPassword(e.target.value)}
+                    className="w-full pl-3.5 pr-11 py-2.5 border border-slate-300 rounded-lg outline-none text-slate-800 bg-white placeholder:text-slate-400"
+                    placeholder="Enter your password"
+                    autoComplete="current-password"
+                    required
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminPassword(v => !v)}
+                    aria-label={showAdminPassword ? 'Hide password' : 'Show password'}
+                    aria-pressed={showAdminPassword}
+                    aria-controls="admin-login-password"
+                    title={showAdminPassword ? 'Hide password' : 'Show password'}
+                    className="absolute inset-y-0 right-0 flex w-11 items-center justify-center rounded-r-lg text-slate-500 hover:text-slate-800"
+                  >
+                    {showAdminPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
+                  </button>
+                </div>
               </div>
               {adminError && (
                 <div role="alert" className="flex items-start gap-2 text-sm text-red-700 bg-red-50 p-3 rounded-lg border border-red-100">
@@ -864,9 +878,9 @@ const AdminAppInner: React.FC = () => {
       {isFullAdmin && currentView === 'users' && <UserDirectory role={adminRole} />}
       {currentView === 'dashboard' && <Dashboard exams={exams} students={students} sessions={sessions} />}
       {isFullAdmin && currentView === 'exams' && (
-        <ExamManager students={students} exams={exams} onUpdateExams={setExams} onUpdateStudents={setStudents} role={adminRole} />
+        <ExamManager students={students} exams={exams} onUpdateExams={setExams} onUpdateStudents={setStudents} role={adminRole} activeCompanyId={activeCompanyId} />
       )}
-      {isFullAdmin && currentView === 'students' && <StudentManager students={students} onUpdateStudents={setStudents} role={adminRole} />}
+      {isFullAdmin && currentView === 'students' && <StudentManager students={students} onUpdateStudents={setStudents} role={adminRole} activeCompanyId={activeCompanyId} />}
       {isFullAdmin && currentView === 'integrations' && <Integrations role={adminRole} />}
       {isFullAdmin && currentView === 'certificates' && <Certificates role={adminRole} />}
       {isFullAdmin && currentView === 'communications' && <Communications />}
@@ -921,6 +935,27 @@ const getShortLinkCode = (): string | null => {
 };
 const SHORT_LINK_INVALID_MESSAGE = 'This exam link is invalid or has expired. Please use the link from your latest invitation email.';
 const STUDENT_SERVER_UNREACHABLE_MESSAGE = "We couldn't reach the exam server to load your exam. Check your internet connection and reload this page.";
+
+// The termination reason the exam page records ("Tab switch violation limit reached (3 of 3) after 2
+// warnings. Exam terminated.") in plain, second-person words for the "Exam ended" screen. Display
+// only — the recorded reason sent to the server is unchanged.
+const TERMINATION_CATEGORY_WORDS: Record<string, string> = {
+  'tab switch': 'leaving the exam window (switching tabs or apps)',
+  'copy/paste': 'copy, paste or print attempts',
+  'fullscreen': 'leaving fullscreen',
+  'microphone': 'microphone alerts (talking or sound detected)',
+  'camera': 'camera alerts (for example, your face not being visible)',
+};
+const describeTerminationReason = (reason: string): string => {
+  const m = /^(.+?) violation limit reached \((\d+) of (\d+)\)/i.exec(String(reason || '').trim());
+  if (m) {
+    const what = TERMINATION_CATEGORY_WORDS[m[1].trim().toLowerCase()] || m[1].trim().toLowerCase();
+    return `The exam rules allow a limited number of alerts for ${what}. You reached that limit (${m[2]} of ${m[3]}), so the exam was ended automatically.`;
+  }
+  return reason && reason.trim()
+    ? reason.trim()
+    : 'The exam was ended automatically because a proctoring rule limit was reached.';
+};
 
 const StudentApp: React.FC = () => {
   // Captured once at load: a "?<code>" / "/x/<code>" URL whose code still has to be resolved to a token.
@@ -993,6 +1028,12 @@ const StudentApp: React.FC = () => {
   // Set when sessions.php start refused a late FIRST entry (LATE_ENTRY_CLOSED): the pre-start card is
   // replaced by a friendly "entry has closed" screen instead of a red error.
   const [lateEntryBlock, setLateEntryBlock] = useState<{ closedAt: number | null; message: string } | null>(null);
+  // Presentation only: after an attempt is ended by the proctoring rules, show a clear "Exam ended"
+  // screen (reason in plain words, what happened to the answers, the reattempt request) instead of
+  // dropping the candidate back on the token screen with one red line. Cleared when they move on.
+  // "Use Manual Token" on a link that was already verified asks first instead of silently dropping it.
+  const [confirmManualToken, setConfirmManualToken] = useState(false);
+  const [examEnded, setExamEnded] = useState<{ examTitle: string; studentName: string; reason: string; answersSubmitted: boolean } | null>(null);
   // Re-renders the pre-start card while a late-entry cut-off is ahead, so "Entry allowed until"
   // turns into "Entry closed at" without a reload.
   const [preStartNow, setPreStartNow] = useState(() => Date.now());
@@ -1476,6 +1517,12 @@ const StudentApp: React.FC = () => {
         if (!synced) {
           console.error('Failed to terminate session after retries — the abandoned-session sweep will reconcile it later.');
         }
+        setExamEnded({
+          examTitle: activeExam.title,
+          studentName: currentStudent.fullName,
+          reason: data.terminationReason || '',
+          answersSubmitted: synced,
+        });
         setAccessRequestContext({
           examId: activeExam.id,
           studentId: currentStudent.id,
@@ -1689,6 +1736,81 @@ const StudentApp: React.FC = () => {
     );
   }
 
+  if (examEnded) {
+    const reasonText = describeTerminationReason(examEnded.reason);
+    // tokenError still carries the raw reason right after the termination; afterwards it reports the
+    // reattempt request (submitted / already granted / failed) — show only that, and not when the
+    // request box below already shows the same line (after "Request Access" both carry it).
+    const requestFeedback = tokenError && tokenError !== examEnded.reason
+      && tokenError !== 'Access blocked due to violation threshold. Request admin approval to reattempt.'
+      && tokenError !== accessRequestContext?.message
+      ? tokenError : '';
+    return (
+      <div className="min-h-screen relative lsc-auth-bg">
+        <div className="relative z-10 min-h-screen flex items-center justify-center p-6">
+          <main className="w-full max-w-xl lsc-card p-8 space-y-6" aria-labelledby="exam-ended-title">
+            <div className="flex items-start gap-4">
+              <div className="h-12 w-12 shrink-0 rounded-full bg-rose-50 text-rose-600 flex items-center justify-center">
+                <ShieldX size={24} aria-hidden="true" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[11px] uppercase tracking-[0.24em] text-slate-500">LSC Exam Proctor</div>
+                <h1 id="exam-ended-title" className="text-2xl font-semibold text-slate-900">Your exam has ended</h1>
+                <p className="mt-1 text-sm text-slate-500 break-words">
+                  {examEnded.examTitle}{examEnded.studentName ? ` · ${examEnded.studentName}` : ''}
+                </p>
+              </div>
+            </div>
+
+            <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-1.5">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Why it ended</h2>
+              <p className="text-sm text-slate-800">{reasonText}</p>
+            </section>
+
+            <section className="rounded-xl border border-slate-200 bg-white p-4 space-y-1.5">
+              <h2 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Your answers</h2>
+              {examEnded.answersSubmitted ? (
+                <p className="flex items-start gap-2 text-sm text-slate-800">
+                  <CheckCircle2 size={16} className="mt-0.5 shrink-0 text-teal-600" aria-hidden="true" />
+                  <span>The answers you gave up to this point were submitted to the exam server.</span>
+                </p>
+              ) : (
+                <p className="flex items-start gap-2 text-sm text-slate-800">
+                  <AlertCircle size={16} className="mt-0.5 shrink-0 text-amber-600" aria-hidden="true" />
+                  <span>We couldn't confirm the final submission with the exam server. Answers that were saved automatically during the exam are kept on the server.</span>
+                </p>
+              )}
+            </section>
+
+            {accessRequestContext && (
+              <section className="space-y-2">
+                <h2 className="text-xs font-semibold uppercase tracking-[0.16em] text-slate-500">Think this was a mistake?</h2>
+                <p className="text-sm text-slate-600">
+                  You can ask your exam administrator for another attempt. If they approve it, open your exam link again to start.
+                </p>
+                {requestFeedback && (
+                  <div role="status" className="flex items-start gap-2 text-sm text-slate-700 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                    <AlertCircle size={16} className="mt-0.5 shrink-0 text-slate-500" aria-hidden="true" />
+                    <span>{requestFeedback}</span>
+                  </div>
+                )}
+                {renderAccessRequestAction()}
+              </section>
+            )}
+            {!accessRequestContext && requestFeedback && (
+              <div role="status" className="flex items-start gap-2 text-sm text-slate-700 bg-slate-50 p-3 rounded-lg border border-slate-200">
+                <AlertCircle size={16} className="mt-0.5 shrink-0 text-slate-500" aria-hidden="true" />
+                <span>{requestFeedback}</span>
+              </div>
+            )}
+
+            <p className="text-xs text-slate-500">You can close this window.</p>
+          </main>
+        </div>
+      </div>
+    );
+  }
+
   if (isDirectLinkMode) {
     const linkLoading = !shortLinkResolving && !preStartContext && !tokenError && (pendingToken !== null || !studentsLoaded || !examsLoaded);
     return (
@@ -1706,17 +1828,56 @@ const StudentApp: React.FC = () => {
               <button
                 type="button"
                 onClick={() => {
+                  // A verified link would be thrown away: ask first (the card below explains).
+                  if (preStartContext) {
+                    setConfirmManualToken(true);
+                    return;
+                  }
                   setIsDirectLinkMode(false);
                   setPreStartContext(null);
                   setTokenError('');
                   setAccessRequestContext(null);
                   setLateEntryBlock(null);
                 }}
+                aria-expanded={preStartContext ? confirmManualToken : undefined}
                 className="px-4 py-2 rounded-lg border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50"
               >
                 Use Manual Token
               </button>
             </div>
+
+            {confirmManualToken && preStartContext && (
+              <div role="alert" className="rounded-xl border border-amber-200 bg-amber-50 p-4 space-y-3">
+                <p className="text-sm text-amber-900">
+                  Your exam link is already verified for <span className="font-semibold">{preStartContext.exam.title}</span>.
+                  Switching to a manual token closes it here, and you'll need to type your token to continue.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    autoFocus
+                    onClick={() => setConfirmManualToken(false)}
+                    className="px-4 py-2 rounded-lg lsc-button-primary text-sm"
+                  >
+                    Stay on this exam
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmManualToken(false);
+                      setIsDirectLinkMode(false);
+                      setPreStartContext(null);
+                      setTokenError('');
+                      setAccessRequestContext(null);
+                      setLateEntryBlock(null);
+                    }}
+                    className="px-4 py-2 rounded-lg border border-amber-300 bg-white text-sm font-medium text-amber-900 hover:bg-amber-100"
+                  >
+                    Use a token instead
+                  </button>
+                </div>
+              </div>
+            )}
 
             {shortLinkResolving && !tokenError && (
               <div role="status" className="rounded-xl border border-slate-200 bg-white px-5 py-4 text-sm text-slate-600">

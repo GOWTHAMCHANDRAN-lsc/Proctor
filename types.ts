@@ -209,6 +209,11 @@ export interface Exam {
   // sessions.php start (LATE_ENTRY_CLOSED).
   lateEntryEnabled?: boolean;
   lateEntryMinutes?: number;
+  // How a proctored attempt is recorded (default 'CLIPS'). CLIPS = short evidence clips around each
+  // incident + a camera/screen snapshot every 60 s (scales to large exams). FULL = one continuous
+  // combined screen + camera recording (small, high-stakes groups); the server falls back to CLIPS
+  // when it is low on disk.
+  recordingMode?: RecordingMode;
   attemptPolicy?: 'LAST'; // Multi-attempt scoring policy disabled; always last attempt
   reconnectLimit?: number; // Allowed reconnection attempts for active sessions
   passPercent?: number; // Percentage required to pass the exam
@@ -262,6 +267,7 @@ export interface Exam {
 }
 
 export type ProctoringMode = 'PROCTORED' | 'UNPROCTORED';
+export type RecordingMode = 'CLIPS' | 'FULL';
 
 /** A reusable, company-owned collection of questions (Question Bank tab). */
 export interface QuestionBank {
@@ -775,11 +781,47 @@ export interface RecordingSessionRecord {
     fileUrl?: string | null;
     createdAt?: number | null;
   }>;
+  // FULL = continuous recording (streams above). CLIPS = evidence clips + timeline snapshots
+  // (no continuous video). captureNote says why a FULL exam recorded clips (server low on disk).
+  captureMode?: 'FULL' | 'CLIPS';
+  captureNote?: string | null;
+  clipCount?: number;
+  snapshotCount?: number;
+  evidenceBytes?: number;
   // On-demand re-analysis of this recording's camera stream against the live AI detector.
   recheckStatus?: 'PENDING' | 'RUNNING' | 'DONE' | 'FAILED' | null;
   recheckFoundCount?: number | null;
   recheckError?: string | null;
   recheckFinishedAt?: number | null;
+}
+
+/** One evidence clip (recordings.php mode=evidence / mode=clips): 15 s parts played in order. */
+export interface EvidenceClip {
+  id: number;
+  recordingId: number;
+  sessionId?: number | null;
+  examId: string;
+  studentId: string;
+  incidentId?: string | null;
+  /** Every incident the clip covers (the first one plus any that happened while it was recorded). */
+  incidentIds: string[];
+  violationId?: number | null;
+  violationType?: string | null;
+  countsTowardLimit: boolean;
+  eventAt?: number | null;
+  startedAt?: number | null;
+  endedAt?: number | null;
+  mimeType?: string | null;
+  sizeBytes: number;
+  parts: Array<{ url: string; sizeBytes: number; startedAt?: number | null; endedAt?: number | null }>;
+}
+
+/** One evidence timeline snapshot (camera + screen JPEG, every ~60 s in evidence-clip mode). */
+export interface EvidenceSnapshot {
+  id: number;
+  capturedAt: number;
+  sizeBytes: number;
+  url: string;
 }
 
 export interface RecordingSummary {

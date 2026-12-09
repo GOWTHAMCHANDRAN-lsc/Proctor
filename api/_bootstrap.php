@@ -465,6 +465,12 @@ function require_staff(?array $payload = null): string {
 }
 
 function db_column_exists(PDO $pdo, string $table, string $column): bool {
+    // Once scripts/migrate.php (or the first request after a deploy) has applied the schema, the column
+    // snapshot answers "exists" without a query (see api/_schema.php). Checked before the per-request
+    // cache so a column added earlier in this same request is seen too.
+    if (pg_schema_snapshot_has_column($table, $column)) {
+        return true;
+    }
     try {
         static $columnCache = [];
         $cacheKey = "{$table}.{$column}";
@@ -483,6 +489,9 @@ function db_column_exists(PDO $pdo, string $table, string $column): bool {
 }
 
 function db_table_exists(PDO $pdo, string $table): bool {
+    if (pg_schema_snapshot_has_table($table)) {
+        return true;
+    }
     try {
         $stmt = $pdo->prepare('SHOW TABLES LIKE ?');
         $stmt->execute([$table]);
@@ -683,6 +692,7 @@ function db_add_column_if_missing(PDO $pdo, string $table, string $column, strin
         }
     } catch (Throwable $e) {
         // Runtime migrations are best-effort; normal query errors will still surface.
+        error_log("[proctor-schema] ALTER TABLE {$table} ADD COLUMN {$column} failed: " . $e->getMessage());
     }
 }
 
@@ -1478,6 +1488,24 @@ function ensure_exam_late_entry_columns(PDO $pdo): void {
     db_add_column_if_missing($pdo, 'exams', 'late_entry_minutes', 'INT NULL');
 }
 
+/**
+ * Per-exam recording mode (Exam.recordingMode, set in the exam editor):
+ *   CLIPS (default, every existing exam) = evidence clips around incidents + a camera/screen
+ *         snapshot every 60 s — sized for 1,000 simultaneous candidates on one server.
+ *   FULL  = one continuous combined (screen + camera) recording per attempt, for small,
+ *         high-stakes groups. recordings.php INIT falls back to CLIPS when the server is low on disk.
+ */
+const RECORDING_MODES = ['CLIPS', 'FULL'];
+
+function ensure_exam_recording_mode_column(PDO $pdo): void {
+    db_add_column_if_missing($pdo, 'exams', 'recording_mode', "VARCHAR(16) NOT NULL DEFAULT 'CLIPS'");
+}
+
+function normalize_recording_mode($raw): string {
+    $mode = strtoupper(trim((string)$raw));
+    return in_array($mode, RECORDING_MODES, true) ? $mode : 'CLIPS';
+}
+
 function exam_late_entry_ready(PDO $pdo): bool {
     return db_column_exists($pdo, 'exams', 'late_entry_enabled') && db_column_exists($pdo, 'exams', 'late_entry_minutes');
 }
@@ -2095,6 +2123,8 @@ function audit_log(PDO $pdo, array $entry): void {
     }
 }
 
+require_once __DIR__ . '/_schema.php';
+
 $env = load_env_files(ENV_PATHS);
 // Expose the loaded env to helper functions (pg_env / token signing) that run without $env in scope.
 $GLOBALS['__pg_env'] = $env;
@@ -2111,25 +2141,72 @@ $dbName = $env['MYSQL_DATABASE'] ?? 'proctorguard';
 $dbUser = $env['MYSQL_USER'] ?? 'root';
 $dbPass = $env['MYSQL_PASSWORD'] ?? '';
 
-try {
-    $dsn = "mysql:host={$dbHost};port={$dbPort};dbname={$dbName};charset=utf8mb4";
-    $pdo = new PDO($dsn, $dbUser, $dbPass, [
-        PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
-        PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
-    ]);
-    $pdo->exec("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci");
-    // Pin the connection timezone to UTC so NOW()/NOW(3) (used for exam_sessions
-    // start_time/end_time and audit logs) line up with the UTC wall-clock that PHP
-    // writes for exam start_time/end_time. Without this, MySQL would fall back to its
-    // SYSTEM timezone and diverge from PHP.
-    $pdo->exec("SET time_zone = '+00:00'");
-} catch (Throwable $e) {
+/**
+ * Connect, retrying a transient failure (MySQL restarting, max_connections momentarily reached, a
+ * socket hiccup). CLI workers/cron: 3 attempts with backoff (0.5 s, 1 s). Web: one quick retry after
+ * 150 ms, so a request never holds a PHP-FPM worker for long. Every failed attempt is logged with the
+ * driver's error code and message (never the password) — this used to be swallowed, which is why the
+ * cron logs only ever said "Database connection failed". Clients get the same JSON error as before.
+ */
+function pg_db_connect(string $host, string $port, string $name, string $user, string $pass): ?PDO {
+    $isCli = PHP_SAPI === 'cli';
+    $attempts = $isCli ? 3 : 2;
+    $dsn = "mysql:host={$host};port={$port};dbname={$name};charset=utf8mb4";
+    for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+        try {
+            $pdo = new PDO($dsn, $user, $pass, [
+                PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                // Connect timeout (seconds). The default is PHP's default_socket_timeout (60 s): a dead
+                // database would park every PHP-FPM worker for a minute.
+                PDO::ATTR_TIMEOUT => $isCli ? 10 : 5,
+            ]);
+            // One round trip for both session settings (was two statements). Pin the connection
+            // timezone to UTC so NOW()/NOW(3) (used for exam_sessions start_time/end_time and audit
+            // logs) line up with the UTC wall-clock that PHP writes for exam start_time/end_time.
+            // Without this, MySQL would fall back to its SYSTEM timezone and diverge from PHP.
+            $pdo->exec("SET NAMES utf8mb4 COLLATE utf8mb4_general_ci, time_zone = '+00:00'");
+            if ($attempt > 1) {
+                error_log(sprintf('[proctor-db] connected to %s:%s/%s on attempt %d/%d', $host, $port, $name, $attempt, $attempts));
+            }
+            return $pdo;
+        } catch (Throwable $e) {
+            $code = $e instanceof PDOException && isset($e->errorInfo[1]) ? (string)$e->errorInfo[1] : (string)$e->getCode();
+            $message = $e->getMessage();
+            if ($pass !== '') {
+                $message = str_replace($pass, '***', $message);
+            }
+            error_log(sprintf('[proctor-db] connect attempt %d/%d to %s:%s/%s as %s failed: %s [%s] %s',
+                $attempt, $attempts, $host, $port, $name, $user, get_class($e), $code, $message));
+            if ($attempt < $attempts) {
+                usleep($isCli ? 500000 * (2 ** ($attempt - 1)) : 150000);
+            }
+        }
+    }
+    return null;
+}
+
+// PG_BOOTSTRAP_NO_DB: set by an endpoint before including this file for a request that never touches
+// the database (live.php mode=frame: a signed URL whose file path is derived from the URL itself).
+// $pdo is then null and no connection is opened.
+$pdo = defined('PG_BOOTSTRAP_NO_DB')
+    ? null
+    : pg_db_connect((string)$dbHost, (string)$dbPort, (string)$dbName, (string)$dbUser, (string)$dbPass);
+if ($pdo === null && !defined('PG_BOOTSTRAP_NO_DB')) {
+    if (PHP_SAPI === 'cli') {
+        // Same body as the web response, but a non-zero exit so cron / deploy scripts see the failure.
+        echo json_encode(['error' => 'Database connection failed.']), PHP_EOL;
+        exit(1);
+    }
     json_response(['error' => 'Database connection failed.'], 500);
 }
 
-ensure_audit_role_enum($pdo);
-ensure_question_type_schema($pdo);
-ensure_marks_decimal_schema($pdo);
-ensure_company_directory_schema($pdo);
-ensure_platform_user_schema($pdo, $env);
-ensure_student_company_scoped_uniqueness($pdo);
+// Schema checks run once per deploy (scripts/migrate.php), not per request — see api/_schema.php.
+// scripts/migrate.php defines PG_SCHEMA_MIGRATE_CLI and runs everything itself.
+if ($pdo instanceof PDO && !defined('PG_SCHEMA_MIGRATE_CLI')) {
+    pg_schema_ensure_current($pdo, $env);
+    if (!pg_schema_is_current()) {
+        // Gate switched off (PG_SCHEMA_GATE=0) or the migration lock was busy: the pre-gating behaviour.
+        pg_schema_core($pdo, $env);
+    }
+}

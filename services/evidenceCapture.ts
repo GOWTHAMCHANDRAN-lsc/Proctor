@@ -151,6 +151,26 @@ const fitText = (ctx: CanvasRenderingContext2D, text: string, maxW: number): str
   return `${t}…`;
 };
 
+/** Output tuning. Defaults = violation evidence (1280 wide, quality 0.7 stepping down, ≤ ~250 KB). */
+export interface ComposeOptions {
+  /** JPEG qualities tried in order until the image fits maxChars. */
+  qualities?: number[];
+  /** Data-URL length budget. */
+  maxChars?: number;
+  /** Output scale (e.g. 0.75 → 960 x 360 for the evidence timeline). */
+  scale?: number;
+  /** 'neutral' = slate caption band (routine timeline snapshot) instead of the red incident band. */
+  tone?: 'alert' | 'neutral';
+}
+
+/** Evidence-clip mode timeline snapshot: 960 x 360, ~40-80 KB. */
+export const TIMELINE_SNAPSHOT_OPTIONS: ComposeOptions = {
+  qualities: [0.55, 0.45, 0.35],
+  maxChars: 110_000,
+  scale: 0.75,
+  tone: 'neutral',
+};
+
 /**
  * Build the combined evidence image from already-grabbed frames (and release them). Returns a JPEG
  * data URL, or undefined when neither the camera nor the screen could be read (never throws).
@@ -159,6 +179,7 @@ export const composeEvidence = (
   frames: EvidenceFrames,
   focus: EvidenceFocus,
   caption: EvidenceCaption,
+  options?: ComposeOptions,
 ): string | undefined => {
   const cam = frames.camera;
   const scr = frames.screen;
@@ -206,15 +227,16 @@ export const composeEvidence = (
 
     // Caption band.
     const y0 = CONTENT_H;
-    ctx.fillStyle = '#7f1d1d';
+    const neutral = options?.tone === 'neutral';
+    ctx.fillStyle = neutral ? '#1e293b' : '#7f1d1d';
     ctx.fillRect(0, y0, canvas.width, BAND_H);
-    ctx.fillStyle = '#fef2f2';
+    ctx.fillStyle = neutral ? '#f8fafc' : '#fef2f2';
     ctx.textBaseline = 'alphabetic';
     ctx.font = 'bold 16px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
     const line1 = caption.detail ? `${caption.title} — ${caption.detail}` : caption.title;
     ctx.fillText(fitText(ctx, line1, canvas.width - 24), 12, y0 + 20);
     ctx.font = '13px system-ui, -apple-system, "Segoe UI", Roboto, sans-serif';
-    ctx.fillStyle = '#fecaca';
+    ctx.fillStyle = neutral ? '#cbd5e1' : '#fecaca';
     let when = '';
     try {
       when = new Date(caption.at).toLocaleString(undefined, {
@@ -226,10 +248,27 @@ export const composeEvidence = (
     const source = cam && scr ? 'camera + screen' : cam ? 'camera only (screen not available)' : 'screen only (camera not available)';
     ctx.fillText(fitText(ctx, `${when} · ${caption.candidate} · ${source}`, canvas.width - 24), 12, y0 + 39);
 
+    let out: HTMLCanvasElement = canvas;
+    const scale = options?.scale;
+    if (scale && scale > 0 && scale < 1) {
+      const small = document.createElement('canvas');
+      small.width = Math.max(1, Math.round(canvas.width * scale));
+      small.height = Math.max(1, Math.round(canvas.height * scale));
+      const sctx = small.getContext('2d');
+      if (sctx) {
+        sctx.imageSmoothingEnabled = true;
+        sctx.imageSmoothingQuality = 'high';
+        sctx.drawImage(canvas, 0, 0, small.width, small.height);
+        out = small;
+      }
+    }
+
     // Keep the image within the evidence budget: step the quality down if a busy frame came out big.
-    for (const q of [0.7, 0.58, 0.46, 0.36]) {
-      const url = canvas.toDataURL('image/jpeg', q);
-      if (url.length <= MAX_DATA_URL_CHARS || q === 0.36) return url;
+    const qualities = options?.qualities?.length ? options.qualities : [0.7, 0.58, 0.46, 0.36];
+    const maxChars = options?.maxChars ?? MAX_DATA_URL_CHARS;
+    for (let i = 0; i < qualities.length; i++) {
+      const url = out.toDataURL('image/jpeg', qualities[i]);
+      if (url.length <= maxChars || i === qualities.length - 1) return url;
     }
     return undefined;
   } catch {

@@ -9,26 +9,6 @@ function feedback_datetime_to_ms(?string $dt): ?int {
     return $ts === false ? null : (int)($ts * 1000);
 }
 
-function ensure_feedback_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS session_feedback (
-      id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      company_id       INT NOT NULL DEFAULT 1,
-      session_id       BIGINT UNSIGNED NULL,
-      exam_id          VARCHAR(64) NOT NULL,
-      student_id       VARCHAR(64) NOT NULL,
-      batch_id         BIGINT UNSIGNED NULL,
-      rating           TINYINT UNSIGNED NOT NULL,
-      clarity_rating   TINYINT UNSIGNED NULL,
-      platform_rating  TINYINT UNSIGNED NULL,
-      comment          TEXT NULL,
-      created_at       TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uk_feedback_session (session_id),
-      INDEX idx_feedback_exam (company_id, exam_id, created_at),
-      INDEX idx_feedback_student (company_id, student_id, created_at),
-      INDEX idx_feedback_batch (company_id, batch_id, created_at)
-    ) ENGINE=InnoDB");
-}
-
 function clamp_rating($value, int $default = 5): int {
     if (!is_numeric($value)) return $default;
     $rating = (int)$value;
@@ -37,7 +17,10 @@ function clamp_rating($value, int $default = 5): int {
     return $rating;
 }
 
-ensure_feedback_schema($pdo);
+// Registered in api/_schema.php ('feedback'): runs only while the schema marker is stale.
+if (!pg_schema_is_current()) {
+    ensure_feedback_schema($pdo);
+}
 $method = $_SERVER['REQUEST_METHOD'];
 
 if ($method === 'GET') {

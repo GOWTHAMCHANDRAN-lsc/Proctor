@@ -6,7 +6,12 @@ through the same per-type cooldown windows the live exam UI uses
 (components/student/ExamTake.tsx's triggerProctorFeedback), so the result reads like
 what a working live detector would actually have logged - not one row per sampled frame.
 
-Usage: ai_recheck.py <video_path> <enroll_descriptor_json_or_empty> [sample_every_ms]
+Usage: ai_recheck.py <video_path> <enroll_descriptor_json_or_empty> [sample_every_ms] [crop]
+
+crop = "pip" for a combined screen + camera recording (full recordings since evidence clips keep
+only that stream): each sampled frame is cut down to the camera picture-in-picture in the bottom-
+right corner (same geometry as ExamTake.tsx's compositor) and upscaled before analysis. The
+evidence snapshot stays the whole frame (screen + camera). Default "none" = a camera-only video.
 
 Prints a single JSON object to stdout: {"violations": [{"type", "offset_ms", "confidence",
 "severity", "metadata", "snapshot"}, ...]} or {"error": "..."} on failure.
@@ -34,6 +39,25 @@ COOLDOWNS_MS = {
 }
 DEFAULT_COOLDOWN_MS = 5000  # IDENTITY_CHANGE and anything else not listed above
 
+# Camera picture-in-picture in the combined recording (ExamTake.tsx PIP_WIDTH_RATIO / PIP_ASPECT).
+PIP_WIDTH_RATIO = 0.25
+PIP_ASPECT = 0.7
+
+
+def crop_pip(frame):
+    h, w = frame.shape[:2]
+    pw = int(round(w * PIP_WIDTH_RATIO))
+    ph = int(round(pw * PIP_ASPECT))
+    pad = max(16, int(round(w * 0.018)))
+    x = max(0, w - pw - pad)
+    y = max(0, h - ph - pad)
+    crop = frame[y:y + ph, x:x + pw]
+    if crop.size == 0:
+        return frame
+    # Detectors want a face bigger than ~80 px: upscale the small inset to 640 wide.
+    scale = 640.0 / max(1, crop.shape[1])
+    return cv2.resize(crop, (640, max(1, int(crop.shape[0] * scale))), interpolation=cv2.INTER_CUBIC)
+
 
 def main() -> None:
     if len(sys.argv) < 2:
@@ -43,6 +67,7 @@ def main() -> None:
     video_path = sys.argv[1]
     descriptor_arg = sys.argv[2] if len(sys.argv) > 2 else ""
     sample_every_ms = int(sys.argv[3]) if len(sys.argv) > 3 else 1000
+    crop_mode = sys.argv[4] if len(sys.argv) > 4 else "none"
 
     try:
         descriptor = json.loads(descriptor_arg) if descriptor_arg.strip() else []
@@ -81,7 +106,8 @@ def main() -> None:
             continue
         next_sample_ms += sample_every_ms
 
-        ok2, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
+        analyzed_frame = crop_pip(frame) if crop_mode == "pip" else frame
+        ok2, buf = cv2.imencode(".jpg", analyzed_frame, [cv2.IMWRITE_JPEG_QUALITY, 80])
         if not ok2:
             continue
         b64 = base64.b64encode(buf.tobytes()).decode("ascii")
@@ -141,8 +167,10 @@ def main() -> None:
             item["snapshot"] = None
             continue
         h, w = frame.shape[:2]
-        scale = 480.0 / w
-        resized = cv2.resize(frame, (480, max(1, int(h * scale))))
+        # A combined frame is screen + a small camera inset: keep it large enough to read both.
+        target_w = 960 if crop_mode == "pip" else 480
+        scale = target_w / w
+        resized = cv2.resize(frame, (target_w, max(1, int(h * scale))))
         ok2, buf = cv2.imencode(".jpg", resized, [cv2.IMWRITE_JPEG_QUALITY, 62])
         item["snapshot"] = f"data:image/jpeg;base64,{base64.b64encode(buf.tobytes()).decode('ascii')}" if ok2 else None
     cap2.release()

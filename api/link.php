@@ -29,22 +29,6 @@ if (($_SERVER['REQUEST_METHOD'] ?? 'GET') !== 'GET') {
     json_response(['error' => 'Method not allowed.'], 405);
 }
 
-function link_ensure_rate_table(PDO $pdo): void {
-    // Same definition as database/schema.sql (the table already exists there; this covers a DB that
-    // predates it).
-    $pdo->exec("CREATE TABLE IF NOT EXISTS rate_limits (
-      id               BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
-      action           VARCHAR(64) NOT NULL,
-      identifier       VARCHAR(255) NOT NULL,
-      attempts         INT NOT NULL DEFAULT 1,
-      first_attempt_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      last_attempt_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (id),
-      UNIQUE KEY uq_rate_limits_action_identifier (action, identifier),
-      KEY idx_rate_limits_expire (action, last_attempt_at)
-    ) ENGINE=InnoDB");
-}
-
 /** Current attempts for (action, ip) in the active fixed window (0 when the window has lapsed). */
 function link_rate_count(PDO $pdo, string $action, string $ip): int {
     $stmt = $pdo->prepare('SELECT attempts FROM rate_limits
@@ -75,7 +59,9 @@ $code = trim((string)($_GET['c'] ?? ''));
 
 $rateLimited = false;
 try {
-    link_ensure_rate_table($pdo);
+    if (!pg_schema_is_current()) {   // registered in api/_schema.php ('link')
+        link_ensure_rate_table($pdo);
+    }
     $rateLimited = link_rate_count($pdo, 'exam_link_miss', $ip) >= LINK_MAX_MISSES
         || link_rate_count($pdo, 'exam_link_all', $ip) >= LINK_MAX_LOOKUPS;
     if (!$rateLimited) {
@@ -103,7 +89,9 @@ if (preg_match('/^[A-Za-z0-9]{6,16}$/', $code) !== 1) {
     $notFound();
 }
 
-ensure_exam_short_link_schema($pdo);
+if (!pg_schema_is_current()) {   // registered in api/_schema.php ('link')
+    ensure_exam_short_link_schema($pdo);
+}
 $stmt = $pdo->prepare('SELECT exam_id, student_id, company_id FROM exam_short_links WHERE code = ? LIMIT 1');
 $stmt->execute([$code]);
 $row = $stmt->fetch();

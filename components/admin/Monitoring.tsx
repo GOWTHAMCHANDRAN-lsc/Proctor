@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ExamSession, Student, Exam } from '../../types';
 import { Monitor, Wifi, MapPin, Search, AlertTriangle, Network, RotateCcw, ShieldAlert } from 'lucide-react';
-import { apiPost } from '../../services/api';
+import { apiGet, apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
 import { IncidentEvidenceDialog } from './IncidentEvidenceDialog';
 
@@ -14,6 +14,12 @@ interface MonitoringProps {
 
 // Session list refresh cadence while this screen is open (paused while the tab is hidden).
 const SESSION_REFRESH_MS = 30000;
+// Rows per server page: the screen opens on running attempts + the last 24 h, "Load older" pages back.
+const RECENT_LIMIT = 500;
+const OLDER_LIMIT = 200;
+
+type MonitoredSession = ExamSession & { id?: number; isLatestAttempt?: boolean };
+interface SessionPage { sessions: MonitoredSession[]; hasMore?: boolean; nextBefore?: string | null }
 
 // The signed-in staff role (same stored auth payload Layout/Dashboard read).
 const getStoredAdminRole = (): string => {
@@ -26,7 +32,7 @@ const getStoredAdminRole = (): string => {
   }
 };
 
-export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exams, onRefreshSessions }) => {
+export const Monitoring: React.FC<MonitoringProps> = ({ sessions: appSessions, students, exams, onRefreshSessions }) => {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterType, setFilterType] = useState<'ALL' | 'SUSPICIOUS'>('ALL');
   const [resettingKey, setResettingKey] = useState<string | null>(null);
@@ -38,17 +44,75 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
   // proctor would only ever get "Failed to reset MAC binding." — don't offer them the button.
   const canResetMac = ['ADMIN', 'SUPER_ADMIN'].includes(getStoredAdminRole());
 
-  // The session list lives in App and was only fetched at login, so this "real-time" screen showed
-  // whatever was true back then. Pull a fresh copy on open and keep it current while visible.
-  const refreshRef = useRef(onRefreshSessions);
-  refreshRef.current = onRefreshSessions;
+  // This screen loads its own list from the server instead of the app-wide every-session-ever list:
+  // running attempts + the last 24 h (sessions.php?view=recent, refreshed every 30 s while visible),
+  // and older pages only when asked ("Load older"). Rows carry the server's own isLatestAttempt.
+  const [recent, setRecent] = useState<MonitoredSession[] | null>(null);
+  const [older, setOlder] = useState<MonitoredSession[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const olderLoadedRef = useRef(false);
+
+  const loadRecent = async () => {
+    try {
+      const res = await apiGet<SessionPage>(`sessions.php?view=recent&limit=${RECENT_LIMIT}`);
+      const rows = Array.isArray(res?.sessions) ? res.sessions : [];
+      setRecent(rows);
+      // Until older pages are opened, "Load older" continues from the end of the recent window.
+      if (!olderLoadedRef.current) {
+        setOlderCursor(res?.nextBefore ?? null);
+        setHasOlder(rows.length > 0 && res?.nextBefore != null);
+      }
+    } catch (e) {
+      console.error('Failed to load sessions:', e);
+    }
+  };
+  const loadRecentRef = useRef(loadRecent);
+  loadRecentRef.current = loadRecent;
+
   useEffect(() => {
-    void refreshRef.current().catch(() => {});
+    void loadRecentRef.current();
     const id = window.setInterval(() => {
-      if (!document.hidden) void refreshRef.current().catch(() => {});
+      if (!document.hidden) void loadRecentRef.current();
     }, SESSION_REFRESH_MS);
     return () => window.clearInterval(id);
   }, []);
+
+  const loadOlder = async () => {
+    if (!olderCursor || loadingOlder) return;
+    setLoadingOlder(true);
+    try {
+      const res = await apiGet<SessionPage>(`sessions.php?view=older&limit=${OLDER_LIMIT}&before=${encodeURIComponent(olderCursor)}`);
+      const rows = Array.isArray(res?.sessions) ? res.sessions : [];
+      olderLoadedRef.current = true;
+      setOlder(prev => [...prev, ...rows]);
+      setOlderCursor(res?.nextBefore ?? null);
+      setHasOlder(!!res?.hasMore);
+    } catch (e) {
+      console.error('Failed to load older sessions:', e);
+    } finally {
+      setLoadingOlder(false);
+    }
+  };
+
+  // Recent rows win over an older copy of the same attempt (fresher flags/status).
+  const sessions: MonitoredSession[] = (() => {
+    if (recent === null) return appSessions; // first paint: whatever the app already has
+    const seen = new Set<string>();
+    const out: MonitoredSession[] = [];
+    [...recent, ...older].forEach(s => {
+      const key = s.id != null ? `id:${s.id}` : `${s.examId}:${s.studentId}:${s.startTime}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      out.push(s);
+    });
+    return out;
+  })();
+
+  const refreshAll = async () => {
+    await Promise.all([loadRecent(), onRefreshSessions().catch(() => {})]);
+  };
 
   // --- Analysis Logic ---
   // NOTE: Students attending from the same public IP (shared campus/office network, common
@@ -77,7 +141,9 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
         studentReg: student?.registrationId || '---',
         examTitle: exam?.title || 'Unknown Exam',
         isActive: session.status === 'IN_PROGRESS',
-        isLatestAttempt: latestStartByKey.get(`${session.examId}:${session.studentId}`) === session.startTime,
+        isLatestAttempt: typeof (session as MonitoredSession).isLatestAttempt === 'boolean'
+          ? !!(session as MonitoredSession).isLatestAttempt
+          : latestStartByKey.get(`${session.examId}:${session.studentId}`) === session.startTime,
         isIpChanged: !!session.ipChangeDetected,
         isDeviceChanged: !!session.deviceChangeDetected,
         isLocationChanged: !!session.locationChangeDetected
@@ -301,7 +367,7 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
                                              studentId: session.studentId
                                            });
                                            alert('Link renewed. The previous attempt was preserved (not deleted) and the student can start again.');
-                                           await onRefreshSessions();
+                                           await refreshAll();
                                          } catch (e) {
                                            console.error(e);
                                            alert('Failed to renew link.');
@@ -332,7 +398,7 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
                                              studentId: session.studentId
                                            });
                                            alert('MAC binding reset. Student can now take exam from a different device.');
-                                           await onRefreshSessions();
+                                           await refreshAll();
                                          } catch (e) {
                                            console.error(e);
                                            alert('Failed to reset MAC binding.');
@@ -366,6 +432,25 @@ export const Monitoring: React.FC<MonitoringProps> = ({ sessions, students, exam
          </table>
          </div>
          <Pagination state={paging} label="sessions" />
+         {(hasOlder || recent !== null) && (
+           <div className="flex items-center justify-between gap-3 border-t border-slate-100 px-4 py-3 text-xs text-slate-500">
+             <span>
+               {older.length === 0
+                 ? 'Showing running attempts and those started in the last 24 hours.'
+                 : `Showing running attempts, the last 24 hours and ${older.length} older attempt${older.length === 1 ? '' : 's'}.`}
+             </span>
+             {hasOlder && (
+               <button
+                 type="button"
+                 onClick={() => void loadOlder()}
+                 disabled={loadingOlder}
+                 className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white text-slate-700 font-semibold hover:bg-slate-50 disabled:opacity-60"
+               >
+                 {loadingOlder ? 'Loading…' : 'Load older'}
+               </button>
+             )}
+           </div>
+         )}
       </div>
       {evidenceFor && (
         <IncidentEvidenceDialog {...evidenceFor} onClose={() => setEvidenceFor(null)} />

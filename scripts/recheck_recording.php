@@ -76,10 +76,17 @@ try {
         exit(1);
     }
 
-    $camStmt = $pdo->prepare("SELECT file_path FROM recording_streams WHERE recording_session_id = ? AND stream_type = 'camera' LIMIT 1");
+    // Prefer the camera-only stream (recordings made before evidence clips). Full recordings now
+    // keep ONLY the combined screen + camera stream: analyse that with the camera picture-in-picture
+    // cropped out (ai_recheck.py "pip"), so detection sees the face rather than the whole screen.
+    $camStmt = $pdo->prepare("SELECT stream_type, file_path FROM recording_streams
+                              WHERE recording_session_id = ? AND stream_type IN ('camera', 'combined') AND size_bytes > 0
+                              ORDER BY (stream_type = 'camera') DESC LIMIT 1");
     $camStmt->execute([$recordingId]);
-    $videoPath = (string)($camStmt->fetchColumn() ?: '');
+    $streamRow = $camStmt->fetch() ?: [];
     $camStmt->closeCursor();
+    $videoPath = (string)($streamRow['file_path'] ?? '');
+    $cropMode = ($streamRow['stream_type'] ?? '') === 'combined' ? 'pip' : 'none';
     if ($videoPath === '' || !is_file($videoPath)) {
         recheck_mark($pdo, $recordingId, 'FAILED', null, 'No camera recording file on disk.');
         exit(1);
@@ -123,7 +130,7 @@ try {
     }
     $errLog = $recheckLogDir . '/recheck_' . $recordingId . '.err';
     $cmd = escapeshellarg($venvPython) . ' ' . escapeshellarg($script) . ' '
-        . escapeshellarg($videoPath) . ' ' . escapeshellarg($descriptorJson) . ' 1000'
+        . escapeshellarg($videoPath) . ' ' . escapeshellarg($descriptorJson) . ' 1000 ' . escapeshellarg($cropMode)
         . ' 2>' . escapeshellarg($errLog);
     $output = shell_exec($cmd);
 

@@ -4,6 +4,8 @@ import { apiGet } from '../../services/api';
 import { formatEpisodeDuration, groupViolationEpisodes } from '../../services/violationEpisodes';
 import { countingLabel, violationDisplayLabel } from '../../services/violationLabels';
 import { EvidenceLightbox, EvidenceThumb, useEvidenceImages, type EvidenceDetails } from './EvidenceViewer';
+import { EvidenceClipPlayer, PlayClipButton, findClipForIncident } from './EvidenceClipPlayer';
+import type { EvidenceClip } from '../../types';
 
 interface Row {
   id: number | string;
@@ -36,6 +38,9 @@ export const IncidentEvidenceDialog: React.FC<{
   const [rows, setRows] = useState<Row[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [evidenceView, setEvidenceView] = useState<EvidenceDetails | null>(null);
+  // Evidence clips of this candidate's attempts (exam recording mode "Evidence clips").
+  const [clips, setClips] = useState<EvidenceClip[]>([]);
+  const [clipView, setClipView] = useState<{ clip: EvidenceClip; title: string } | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -55,11 +60,20 @@ export const IncidentEvidenceDialog: React.FC<{
   }, [examId, studentId, fromTs, toTs]);
 
   useEffect(() => {
-    if (evidenceView) return; // the lightbox owns Escape while it is open
+    let alive = true;
+    const params = new URLSearchParams({ mode: 'clips', examId, studentId });
+    apiGet<{ clips: EvidenceClip[] }>(`recordings.php?${params.toString()}`)
+      .then(data => { if (alive) setClips(data?.clips || []); })
+      .catch(() => { /* no clips: the button just stays hidden */ });
+    return () => { alive = false; };
+  }, [examId, studentId]);
+
+  useEffect(() => {
+    if (evidenceView || clipView) return; // the lightbox / player owns Escape while it is open
     const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') onClose(); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onClose, evidenceView]);
+  }, [onClose, evidenceView, clipView]);
 
   const incidents = useMemo(() => groupViolationEpisodes(
     (rows || []).map(v => ({ ...v, snapshot: v.snapshot || (v.hasSnapshot ? `id:${v.id}` : null) })),
@@ -121,9 +135,26 @@ export const IncidentEvidenceDialog: React.FC<{
                   {counting && (
                     <span className={`px-2 py-0.5 rounded-full border ${ep.counted ? 'border-rose-200 bg-rose-50 text-rose-700' : 'border-slate-200 bg-white text-slate-500'}`}>{counting}</span>
                   )}
+                  {(ep.first.metadata?.aiEngine === 'browser' || ep.first.metadata?.aiEngine === 'server') && (
+                    <span
+                      className="px-2 py-0.5 rounded-full border border-slate-200 bg-white text-slate-500"
+                      title="Where the camera AI analysed this reading: in the candidate's browser, or on the server"
+                    >
+                      AI: {ep.first.metadata.aiEngine === 'browser' ? 'in browser' : 'server'}
+                    </span>
+                  )}
                 </div>
                 {firstText && <p className="text-xs text-slate-600 mt-1">{firstText}</p>}
                 {lastText && lastText !== firstText && <p className="text-xs text-slate-500">{lastText}</p>}
+                {(() => {
+                  const clip = findClipForIncident(
+                    clips,
+                    typeof ep.first.metadata?.incidentId === 'string' ? ep.first.metadata.incidentId : null,
+                    ep.startTs,
+                    ep.first.sessionId,
+                  );
+                  return clip ? <PlayClipButton className="mt-2" clip={clip} onPlay={c => setClipView({ clip: c, title: label })} /> : null;
+                })()}
                 {ref && (
                   <EvidenceThumb
                     src={image}
@@ -151,6 +182,7 @@ export const IncidentEvidenceDialog: React.FC<{
       </div>
     </div>
     <EvidenceLightbox evidence={evidenceView} onClose={() => setEvidenceView(null)} />
+    <EvidenceClipPlayer clip={clipView?.clip ?? null} title={clipView?.title} candidate={candidate} exam={examTitle} onClose={() => setClipView(null)} />
     </>
   );
 };

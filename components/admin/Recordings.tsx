@@ -1,11 +1,12 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Download, Film, Camera, Monitor, Layers, Search, ShieldAlert, ShieldCheck, RefreshCw, ScanSearch, Loader2 } from 'lucide-react';
+import { Download, Film, Camera, Monitor, Layers, Search, ShieldAlert, ShieldCheck, RefreshCw, ScanSearch, Loader2, Clapperboard, Images, AlertTriangle, X } from 'lucide-react';
 import { apiGet, apiPost } from '../../services/api';
 import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, isSustained, formatEpisodeDuration } from '../../services/violationEpisodes';
 import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
 import { EvidenceLightbox, useEvidenceImages, type EvidenceDetails } from './EvidenceViewer';
-import { Exam, RecordingSessionRecord, RecordingSummary, RecordingStreamType, Student, ViolationLog } from '../../types';
+import { EvidenceClipPlayer, clipLabel } from './EvidenceClipPlayer';
+import { EvidenceClip, EvidenceSnapshot, Exam, RecordingSessionRecord, RecordingSummary, RecordingStreamType, Student, ViolationLog } from '../../types';
 
 interface RecordingsProps {
   exams: Exam[];
@@ -94,7 +95,13 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
   const [selectedExamId, setSelectedExamId] = useState('ALL');
   const [selectedStudentId, setSelectedStudentId] = useState('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'ALL' | RecordingSessionRecord['status']>('ALL');
-  const [selectedStreamType, setSelectedStreamType] = useState<'ALL' | RecordingStreamType>('ALL');
+  const [selectedStreamType, setSelectedStreamType] = useState<'ALL' | RecordingStreamType | 'clips'>('ALL');
+  // Evidence-clip sessions: the clips + timeline snapshots panel, and the clip player.
+  const [evidenceSession, setEvidenceSession] = useState<RecordingSessionRecord | null>(null);
+  const [evidenceData, setEvidenceData] = useState<{ clips: EvidenceClip[]; snapshots: EvidenceSnapshot[] } | null>(null);
+  const [evidenceError, setEvidenceError] = useState<string | null>(null);
+  const [clipView, setClipView] = useState<EvidenceClip | null>(null);
+  const [snapshotView, setSnapshotView] = useState<EvidenceDetails | null>(null);
   const [activeStream, setActiveStream] = useState<{ label: string; url: string; live: boolean; startedAt: number; studentLabel: string; examLabel: string } | null>(null);
   const [streamRefreshNonce, setStreamRefreshNonce] = useState(0);
   const [videoError, setVideoError] = useState<string | null>(null);
@@ -180,7 +187,8 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
   // server sweep closes truly-dead empties to COMPLETED, at which point they drop out here.
   const dataSessions = useMemo(
     () => sessions.filter(s =>
-      s.streams.some(st => st.hasFile) || s.status === 'INIT' || s.status === 'RECORDING'),
+      s.streams.some(st => st.hasFile) || (s.clipCount ?? 0) > 0 || (s.snapshotCount ?? 0) > 0
+      || s.status === 'INIT' || s.status === 'RECORDING'),
     [sessions]
   );
 
@@ -231,7 +239,9 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
       if (selectedExamId !== 'ALL' && item.examId !== selectedExamId) return false;
       if (selectedStudentId !== 'ALL' && item.studentId !== selectedStudentId) return false;
       if (selectedStatus !== 'ALL' && item.status !== selectedStatus) return false;
-      if (selectedStreamType !== 'ALL') {
+      if (selectedStreamType === 'clips') {
+        if (item.captureMode !== 'CLIPS') return false;
+      } else if (selectedStreamType !== 'ALL') {
         const hasSelectedStream = item.streams.some(
           s => s.streamType === selectedStreamType && s.hasFile
         );
@@ -308,6 +318,20 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
     void loadSessionViolations(session);
   };
 
+  const openEvidence = async (session: RecordingSessionRecord) => {
+    setEvidenceSession(session);
+    setEvidenceData(null);
+    setEvidenceError(null);
+    try {
+      const res = await apiGet<{ clips: EvidenceClip[]; snapshots: EvidenceSnapshot[] }>(`recordings.php?mode=evidence&recordingId=${session.id}`);
+      if (!mountedRef.current) return;
+      setEvidenceData({ clips: res?.clips || [], snapshots: res?.snapshots || [] });
+    } catch (e) {
+      console.error('Failed to load evidence:', e);
+      if (mountedRef.current) setEvidenceError('Could not load the evidence for this session.');
+    }
+  };
+
   const seekToViolation = (v: RecordingViolation) => {
     if (!activeStream || !videoRef.current) return;
     const offset = Math.max(0, (v.timestamp - activeStream.startedAt) / 1000);
@@ -344,7 +368,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
           <h2 className="lsc-title flex items-center gap-2">
             <Film size={20} className="text-[var(--lsc-primary)]" /> Recordings
           </h2>
-          <p className="lsc-subtitle mt-1">Exam-wise and student-wise camera/screen/combined recordings.</p>
+          <p className="lsc-subtitle mt-1">Exam-wise and student-wise full recordings and evidence clips (incident clips + snapshot timeline).</p>
         </div>
       </div>
 
@@ -405,6 +429,7 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
             <option value="camera">Camera</option>
             <option value="screen">Screen</option>
             <option value="combined">Combined</option>
+            <option value="clips">Evidence clips</option>
           </select>
         </div>
         <div className="mt-3 flex items-center justify-between">
@@ -483,29 +508,43 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                       </span>
                     </td>
                     <td className="px-4 py-3">
-                      <div className="flex flex-wrap gap-2">
-                        <StreamButton
-                          label={`Camera (${formatStreamSize(cam?.sizeBytes)})`}
-                          disabled={!cam?.hasFile}
-                          onClick={() => openStream(session, 'camera')}
-                        />
-                        <StreamButton
-                          label={`Screen (${formatStreamSize(scr?.sizeBytes)})`}
-                          disabled={!scr?.hasFile}
-                          onClick={() => openStream(session, 'screen')}
-                        />
-                        <StreamButton
-                          label={`Combined (${formatStreamSize(cmb?.sizeBytes)})`}
-                          disabled={!cmb?.hasFile}
-                          onClick={() => openStream(session, 'combined')}
-                        />
-                      </div>
+                      {session.captureMode === 'CLIPS' ? (
+                        <div className="flex flex-wrap gap-2 items-center">
+                          <span className="text-[10px] px-1.5 py-0.5 rounded-full border border-blue-200 bg-blue-50 text-blue-700 font-semibold">EVIDENCE CLIPS</span>
+                          <StreamButton
+                            label={`Clips (${session.clipCount ?? 0}) · Snapshots (${session.snapshotCount ?? 0})`}
+                            disabled={(session.clipCount ?? 0) === 0 && (session.snapshotCount ?? 0) === 0}
+                            onClick={() => { void openEvidence(session); }}
+                          />
+                        </div>
+                      ) : (
+                        <div className="flex flex-wrap gap-2">
+                          {/* Full recordings since evidence clips keep only the combined stream; older
+                              ones also have separate camera and screen files. */}
+                          {cam?.hasFile && (
+                            <StreamButton label={`Camera (${formatStreamSize(cam?.sizeBytes)})`} disabled={false} onClick={() => openStream(session, 'camera')} />
+                          )}
+                          {scr?.hasFile && (
+                            <StreamButton label={`Screen (${formatStreamSize(scr?.sizeBytes)})`} disabled={false} onClick={() => openStream(session, 'screen')} />
+                          )}
+                          <StreamButton
+                            label={`Combined (${formatStreamSize(cmb?.sizeBytes)})`}
+                            disabled={!cmb?.hasFile}
+                            onClick={() => openStream(session, 'combined')}
+                          />
+                        </div>
+                      )}
                       {/* Explain camera-only sessions so a missing screen recording doesn't read as
                           "broken": on phones/tablets screen capture isn't available, and on desktop the
                           candidate may have declined the screen-share prompt. */}
-                      {cam?.hasFile && !scr?.hasFile && !cmb?.hasFile && (
+                      {session.captureMode !== 'CLIPS' && cam?.hasFile && !scr?.hasFile && !cmb?.hasFile && (
                         <div className="text-[11px] text-slate-400 mt-1.5">
                           Camera only — screen not captured (mobile device or screen-share declined)
+                        </div>
+                      )}
+                      {session.captureNote && (
+                        <div className="text-[11px] text-amber-700 mt-1.5 flex items-start gap-1 max-w-[320px]">
+                          <AlertTriangle size={12} className="shrink-0 mt-px" /> {session.captureNote}
                         </div>
                       )}
                     </td>
@@ -513,6 +552,14 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                       {(() => {
                         const starting = !!recheckStarting[session.id];
                         const inFlight = starting || session.recheckStatus === 'PENDING' || session.recheckStatus === 'RUNNING';
+                        // Evidence-clip sessions have no continuous camera video to re-analyse.
+                        if (session.captureMode === 'CLIPS') {
+                          return (
+                            <span className="text-[11px] text-slate-400 max-w-[180px] inline-block" title="AI recheck re-analyses a continuous recording. This attempt was recorded as evidence clips — review its clips and snapshots instead.">
+                              Not available — evidence-clip session
+                            </span>
+                          );
+                        }
                         if (inFlight) {
                           return (
                             <span className="inline-flex items-center gap-1.5 text-xs text-slate-500">
@@ -524,11 +571,13 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
                           <div className="flex flex-col gap-1 items-start">
                             <button
                               onClick={() => handleRecheck(session.id)}
-                              disabled={!canRecheck || !cam?.hasFile || !session.sessionId}
+                              disabled={!canRecheck || !(cam?.hasFile || cmb?.hasFile) || !session.sessionId}
                               title={!canRecheck
                                 ? 'Only admins can start a recheck'
                                 : !session.sessionId
                                   ? 'No linked exam session'
+                                  : !(cam?.hasFile || cmb?.hasFile)
+                                    ? 'No camera video in this recording'
                                   : 'Re-analyze this recording against the live AI detector and log any violations it finds'}
                               className="px-2.5 py-1.5 rounded-lg border border-slate-200 text-xs text-slate-600 hover:bg-slate-50 disabled:opacity-40 disabled:hover:bg-transparent inline-flex items-center gap-1.5"
                             >
@@ -755,6 +804,122 @@ export const Recordings: React.FC<RecordingsProps> = ({ exams, students }) => {
         </div>
       )}
       <EvidenceLightbox evidence={evidenceView} onClose={() => setEvidenceView(null)} />
+      {evidenceSession && (() => {
+        const examTitle = exams.find(e => e.id === evidenceSession.examId)?.title || evidenceSession.examId;
+        const studentRec = students.find(st => st.id === evidenceSession.studentId);
+        const candidate = studentRec ? `${studentRec.fullName} (${studentRec.registrationId})` : evidenceSession.studentId;
+        const closePanel = () => { if (!clipView && !snapshotView) setEvidenceSession(null); };
+        return (
+          <div className="fixed inset-0 z-[220] bg-slate-900/60 flex items-center justify-center p-4" onClick={closePanel}>
+            <div
+              className="bg-white w-full max-w-6xl rounded-xl overflow-hidden shadow-2xl flex flex-col max-h-[92vh]"
+              role="dialog"
+              aria-modal="true"
+              aria-label={`Evidence: ${candidate}`}
+              onClick={e => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-slate-200 flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <h4 className="font-semibold text-slate-900 truncate">Evidence — {candidate} · {examTitle}</h4>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    Evidence-clip session started {new Date(evidenceSession.startedAt).toLocaleString()}: video is kept only around incidents, plus a camera + screen snapshot every minute.
+                  </p>
+                  {evidenceSession.captureNote && (
+                    <p className="text-xs text-amber-700 mt-1 flex items-start gap-1"><AlertTriangle size={12} className="shrink-0 mt-px" /> {evidenceSession.captureNote}</p>
+                  )}
+                </div>
+                <button type="button" onClick={() => setEvidenceSession(null)} className="p-2 rounded-lg text-slate-500 hover:bg-slate-100" aria-label="Close" title="Close">
+                  <X size={18} />
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-4 space-y-5 bg-slate-50">
+                {evidenceError && <p className="text-sm text-rose-700">{evidenceError}</p>}
+                {!evidenceData && !evidenceError && <p className="text-sm text-slate-400">Loading evidence…</p>}
+                {evidenceData && (
+                  <>
+                    <section>
+                      <h5 className="text-sm font-semibold text-slate-800 flex items-center gap-2 mb-2">
+                        <Clapperboard size={15} className="text-[var(--lsc-primary)]" /> Incident clips ({evidenceData.clips.length})
+                      </h5>
+                      {evidenceData.clips.length === 0 ? (
+                        <p className="text-xs text-slate-500">No incident produced a clip in this session.</p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                          {evidenceData.clips.map(clip => {
+                            const offset = clip.eventAt != null ? (clip.eventAt - evidenceSession.startedAt) / 1000 : null;
+                            const seconds = clip.startedAt != null && clip.endedAt != null ? Math.round((clip.endedAt - clip.startedAt) / 1000) : null;
+                            return (
+                              <button
+                                key={clip.id}
+                                type="button"
+                                onClick={() => setClipView(clip)}
+                                className={`text-left rounded-lg border bg-white p-3 hover:ring-2 hover:ring-blue-200 ${clip.countsTowardLimit ? 'border-rose-200' : 'border-slate-200'}`}
+                              >
+                                <div className="flex items-center gap-2">
+                                  <Film size={14} className="text-[var(--lsc-primary)] shrink-0" />
+                                  <span className="text-sm font-medium text-slate-900 truncate">{clipLabel(clip)}</span>
+                                  {offset != null && <span className="ml-auto text-[11px] font-mono text-[var(--lsc-primary)] shrink-0">{formatOffset(offset)}</span>}
+                                </div>
+                                <div className="mt-1 text-[11px] text-slate-500">
+                                  {clip.eventAt != null ? new Date(clip.eventAt).toLocaleTimeString() : '—'}
+                                  {seconds != null ? ` · ${seconds}s clip` : ''} · {formatStreamSize(clip.sizeBytes)}
+                                  {clip.incidentIds.length > 1 ? ` · ${clip.incidentIds.length} incidents` : ''}
+                                </div>
+                                <div className={`mt-1 text-[10px] font-semibold ${clip.countsTowardLimit ? 'text-rose-600' : 'text-slate-400'}`}>
+                                  {clip.countsTowardLimit ? 'Counted toward a limit' : 'For review only — not counted'}
+                                </div>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </section>
+                    <section>
+                      <h5 className="text-sm font-semibold text-slate-800 flex items-center gap-2 mb-2">
+                        <Images size={15} className="text-[var(--lsc-primary)]" /> Snapshot timeline ({evidenceData.snapshots.length})
+                      </h5>
+                      {evidenceData.snapshots.length === 0 ? (
+                        <p className="text-xs text-slate-500">No timeline snapshots were stored for this session.</p>
+                      ) : (
+                        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
+                          {evidenceData.snapshots.map(snap => (
+                            <button
+                              key={snap.id}
+                              type="button"
+                              onClick={() => setSnapshotView({
+                                src: snap.url,
+                                title: 'Timeline snapshot',
+                                at: snap.capturedAt,
+                                candidate,
+                                exam: examTitle,
+                                description: `${formatOffset((snap.capturedAt - evidenceSession.startedAt) / 1000)} into the attempt.`,
+                              })}
+                              className="rounded-lg overflow-hidden border border-slate-200 bg-slate-900 hover:ring-2 hover:ring-blue-300 text-left"
+                              title="Click to enlarge"
+                            >
+                              <img src={snap.url} alt={`Snapshot at ${new Date(snap.capturedAt).toLocaleTimeString()}`} loading="lazy" className="w-full h-auto block aspect-[8/3] object-cover" />
+                              <span className="block px-2 py-1 text-[10px] text-slate-200 bg-slate-800">
+                                {new Date(snap.capturedAt).toLocaleTimeString()} · {formatOffset((snap.capturedAt - evidenceSession.startedAt) / 1000)}
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+                  </>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+      <EvidenceClipPlayer
+        clip={clipView}
+        candidate={evidenceSession ? (students.find(st => st.id === evidenceSession.studentId)?.fullName || evidenceSession.studentId) : undefined}
+        exam={evidenceSession ? (exams.find(e => e.id === evidenceSession.examId)?.title || evidenceSession.examId) : undefined}
+        onClose={() => setClipView(null)}
+      />
+      <EvidenceLightbox evidence={snapshotView} onClose={() => setSnapshotView(null)} />
     </div>
   );
 };

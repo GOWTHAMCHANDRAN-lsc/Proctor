@@ -76,30 +76,6 @@ function build_violation_summary(PDO $pdo, int $companyId, string $examId, strin
     ];
 }
 
-function ensure_access_request_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_access_requests (
-      id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      company_id             INT NOT NULL DEFAULT 1,
-      exam_id                VARCHAR(64) NOT NULL,
-      student_id             VARCHAR(64) NOT NULL,
-      session_id             BIGINT UNSIGNED NULL,
-      status                 ENUM('PENDING','GRANTED','REVOKED') NOT NULL DEFAULT 'PENDING',
-      reason                 TEXT NULL,
-      violation_summary_json JSON NULL,
-      review_note            TEXT NULL,
-      reviewed_by            VARCHAR(64) NULL,
-      requested_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      reviewed_at            TIMESTAMP NULL DEFAULT NULL,
-      INDEX idx_access_request_lookup (company_id, exam_id, student_id, status),
-      INDEX idx_access_request_created (requested_at)
-    ) ENGINE=InnoDB");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'request_type', "VARCHAR(32) NOT NULL DEFAULT 'REATTEMPT' AFTER session_id");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'previous_device_fingerprint', "VARCHAR(128) NULL AFTER reason");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'new_device_fingerprint', "VARCHAR(128) NULL AFTER previous_device_fingerprint");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'previous_device_json', "JSON NULL AFTER new_device_fingerprint");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'new_device_json', "JSON NULL AFTER previous_device_json");
-}
-
 function normalize_device_payload($raw): ?array {
     if (!is_array($raw)) return null;
     $out = [];
@@ -115,7 +91,10 @@ function normalize_device_payload($raw): ?array {
 $method = $_SERVER['REQUEST_METHOD'];
 $accessRequestSchemaReady = true;
 try {
-    ensure_access_request_schema($pdo);
+    // Registered in api/_schema.php ('sessions'): runs only while the schema marker is stale.
+    if (!pg_schema_is_current()) {
+        ensure_access_request_schema($pdo);
+    }
 } catch (Throwable $e) {
     $accessRequestSchemaReady = false;
 }

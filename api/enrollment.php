@@ -4,20 +4,6 @@ declare(strict_types=1);
 require __DIR__ . '/_bootstrap.php';
 
 /**
- * Biometric enrollment storage for face-recognition based identity verification.
- *
- * Columns are added to the students table on demand so this works on existing deployments:
- *   - face_descriptor : JSON-encoded 128-float face embedding (the matching reference)
- *   - face_photo      : base64 reference snapshot captured at enrollment (admin review)
- *   - enrolled_at     : when enrollment was last (re)captured
- */
-function ensure_enrollment_schema(PDO $pdo): void {
-    db_add_column_if_missing($pdo, 'students', 'face_descriptor', 'TEXT NULL AFTER registration_id');
-    db_add_column_if_missing($pdo, 'students', 'face_photo', 'MEDIUMTEXT NULL AFTER face_descriptor');
-    db_add_column_if_missing($pdo, 'students', 'enrolled_at', 'TIMESTAMP NULL DEFAULT NULL AFTER face_photo');
-}
-
-/**
  * Who may read or replace a student's biometric template. Previously nobody was checked: anyone
  * with a companyId + studentId could download a candidate's face embedding or overwrite it with
  * their own face (defeating IDENTITY_CHANGE for an impersonator). Allowed now:
@@ -43,7 +29,10 @@ function authorize_enrollment_access(string $studentId, int $companyId, ?array $
     }
 }
 
-ensure_enrollment_schema($pdo);
+// Registered in api/_schema.php ('enrollment'): runs only while the schema marker is stale.
+if (!pg_schema_is_current()) {
+    ensure_enrollment_schema($pdo);
+}
 
 $method = $_SERVER['REQUEST_METHOD'];
 

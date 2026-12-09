@@ -103,56 +103,6 @@ function normalize_allowed_devices($raw): array {
     return count($filtered) > 0 ? $filtered : $all;
 }
 
-function ensure_exam_batch_assignment_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_batch_assignments (
-      exam_id     VARCHAR(64) NOT NULL,
-      batch_id    BIGINT UNSIGNED NOT NULL,
-      assigned_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (exam_id, batch_id),
-      INDEX idx_exam_batch_assignments_batch (batch_id)
-    ) ENGINE=InnoDB");
-}
-
-function ensure_exam_invitation_schema(PDO $pdo): void {
-    $fresh = !db_table_exists($pdo, 'exam_invitations');
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_invitations (
-      exam_id    VARCHAR(64) NOT NULL,
-      student_id VARCHAR(64) NOT NULL,
-      sent_at    TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      PRIMARY KEY (exam_id, student_id),
-      INDEX idx_exam_invitations_student (student_id)
-    ) ENGINE=InnoDB");
-
-    if ($fresh) {
-        // Anyone already assigned when this table first appears has, by assumption, already been sent
-        // their link. Seeding them keeps the first post-upgrade send from re-mailing candidates who
-        // are already sitting a live exam — only students assigned from now on count as uninvited.
-        $pdo->exec('INSERT IGNORE INTO exam_invitations (exam_id, student_id)
-                    SELECT exam_id, student_id FROM exam_assignments');
-    }
-}
-
-// Per-exam, per-kind overrides for the invitation / reminder email an admin composes in the Mail
-// Composer. Kept in its own table rather than on `exams` so saving a template never has to run the
-// full sp_upsert_exam path (which rewrites questions, sections and assignments).
-function ensure_exam_mail_template_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_mail_templates (
-      exam_id    VARCHAR(64) NOT NULL,
-      kind       ENUM('INVITE','REMINDER') NOT NULL,
-      subject    VARCHAR(255) NOT NULL DEFAULT '',
-      message    TEXT NULL,
-      options_json JSON NULL,
-      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-      PRIMARY KEY (exam_id, kind),
-      CONSTRAINT fk_exam_mail_templates_exam
-        FOREIGN KEY (exam_id) REFERENCES exams(id)
-        ON DELETE CASCADE
-    ) ENGINE=InnoDB");
-    // Per-exam email design (header title, button text, accent colour, block switches, closing note)
-    // from the exam editor's Emails section. NULL = the built-in design.
-    db_add_column_if_missing($pdo, 'exam_mail_templates', 'options_json', 'JSON NULL AFTER message');
-}
-
 /**
  * Fresh check for options_json, made once per request AFTER ensure_exam_mail_template_schema(). Not
  * db_column_exists(): that caches the "missing" answer it gave db_add_column_if_missing(), so on the
@@ -162,6 +112,9 @@ function exam_mail_options_ready(PDO $pdo): bool {
     static $ready = null;
     if ($ready !== null) {
         return $ready;
+    }
+    if (pg_schema_snapshot_has_column('exam_mail_templates', 'options_json')) {
+        return $ready = true; // schema applied by migrate.php (api/_schema.php): no query
     }
     try {
         $stmt = $pdo->query("SHOW COLUMNS FROM exam_mail_templates LIKE 'options_json'");
@@ -366,6 +319,9 @@ function exam_proctoring_mode_ready(PDO $pdo): bool {
     if ($ready !== null) {
         return $ready;
     }
+    if (pg_schema_snapshot_has_column('exams', 'auto_terminate')) {
+        return $ready = true; // schema applied by migrate.php (api/_schema.php): no query
+    }
     try {
         $stmt = $pdo->query("SHOW COLUMNS FROM exams LIKE 'auto_terminate'");
         $ready = (bool)$stmt->fetch();
@@ -465,31 +421,12 @@ function fetch_exam_section_questions_direct(PDO $pdo, string $sectionId): array
 }
 
 $method = $_SERVER['REQUEST_METHOD'];
-ensure_exam_batch_assignment_schema($pdo);
-ensure_exam_invitation_schema($pdo);
-ensure_exam_mail_template_schema($pdo);
-// Automatic notifications set in the exam editor (fired by scripts/notify_worker.php).
-ensure_exam_notification_schedule_schema($pdo);
-// Per-exam PROCTORED / UNPROCTORED mode plus the "show alerts" and "end on limit" switches.
-ensure_exam_proctoring_mode_columns($pdo);
-db_add_column_if_missing($pdo, 'exams', 'timezone', 'VARCHAR(64) NULL AFTER end_time');
-db_add_column_if_missing($pdo, 'exams', 'proctor_timing_json', 'JSON NULL AFTER violation_limits_json');
-// Certificate issuance is on-demand only (never automatic on pass) and gated per-exam by this
-// flag, set on exam creation — see api/certificates.php's maybe_issue_certificate().
-db_add_column_if_missing($pdo, 'exams', 'certificate_enabled', 'TINYINT(1) NOT NULL DEFAULT 0');
-// Post-exam feedback form on the candidate's completion screen. Default on = what every existing
-// exam already does.
-db_add_column_if_missing($pdo, 'exams', 'feedback_enabled', 'TINYINT(1) NOT NULL DEFAULT 1');
-// On = every attempt ends at the exam's end time (a candidate who starts at 11:59 for a window
-// closing at 12:00 gets one minute). Off = each attempt runs its full duration from its own start,
-// which is what every existing exam already does. Read by sessions.php and results.php.
-db_add_column_if_missing($pdo, 'exams', 'end_at_exam_close', 'TINYINT(1) NOT NULL DEFAULT 0');
-// Optional late-entry cut-off (start time + N minutes) for a candidate's first entry. Off by default,
-// so existing exams are unchanged. Enforced by sessions.php start.
-ensure_exam_late_entry_columns($pdo);
-// Optional cap on the length of a descriptive (TEXT) answer. NULL = no limit, which is what every
-// existing question keeps, so adding this changes nothing until an admin sets a value.
-db_add_column_if_missing($pdo, 'questions', 'word_limit', 'INT NULL AFTER marks');
+// Registered in api/_schema.php ('exams' → ensure_exams_endpoint_schema(), which holds the calls that
+// used to sit here): runs only while the schema marker is stale. Schema calls added below this block
+// still run on every request until they are registered there too.
+if (!pg_schema_is_current()) {
+    ensure_exams_endpoint_schema($pdo);
+}
 
 /**
  * @param bool $includeBankInfo Staff responses tag Question Bank questions with bankId/bankName (the
@@ -579,6 +516,7 @@ function build_exam_response(array $row, PDO $pdo, int $companyId, bool $include
         'endAtExamClose' => (bool)($row['end_at_exam_close'] ?? 0),
         'lateEntryEnabled' => (bool)($row['late_entry_enabled'] ?? 0),
         'lateEntryMinutes' => normalize_late_entry_minutes($row['late_entry_minutes'] ?? null),
+        'recordingMode' => normalize_recording_mode($row['recording_mode'] ?? 'CLIPS'),
         'attemptPolicy' => $row['attempt_policy'] ?? 'LAST',
         'passPercent' => isset($row['pass_percent']) ? (int)$row['pass_percent'] : 60,
         'reconnectLimit' => isset($row['reconnect_limit']) ? (int)$row['reconnect_limit'] : 0,
@@ -1476,6 +1414,14 @@ if ($method === 'POST') {
             $lateUpdate->closeCursor();
         }
 
+        // Recording mode: same rule — only a payload that carries it changes it (new exams get the
+        // column default, CLIPS). Duplicate / import send the source exam's value.
+        if (array_key_exists('recordingMode', $exam) && db_column_exists($pdo, 'exams', 'recording_mode')) {
+            $recUpdate = $pdo->prepare('UPDATE exams SET recording_mode = ? WHERE id = ? AND company_id = ?');
+            $recUpdate->execute([normalize_recording_mode($exam['recordingMode'] ?? null), $id, $companyId]);
+            $recUpdate->closeCursor();
+        }
+
         if (exam_proctoring_mode_ready($pdo)) {
             $modeUpdate = $pdo->prepare('UPDATE exams SET proctoring_mode = ?, show_violation_alerts = ?, auto_terminate = ? WHERE id = ? AND company_id = ?');
             $modeUpdate->execute([$proctoringMode, $showAlerts ? 1 : 0, $autoTerminate ? 1 : 0, $id, $companyId]);
@@ -1671,6 +1617,12 @@ if ($method === 'POST') {
         $lateStmt->closeCursor();
         $exam['lateEntryEnabled'] = (bool)($lateRow['late_entry_enabled'] ?? 0);
         $exam['lateEntryMinutes'] = normalize_late_entry_minutes($lateRow['late_entry_minutes'] ?? null);
+    }
+    if (db_column_exists($pdo, 'exams', 'recording_mode')) {
+        $recStmt = $pdo->prepare('SELECT recording_mode FROM exams WHERE id = ? AND company_id = ? LIMIT 1');
+        $recStmt->execute([$id, $companyId]);
+        $exam['recordingMode'] = normalize_recording_mode($recStmt->fetchColumn() ?: 'CLIPS');
+        $recStmt->closeCursor();
     }
     $exam['attemptPolicy'] = 'LAST';
     $exam['passPercent'] = $passPercent;

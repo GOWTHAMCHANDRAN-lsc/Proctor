@@ -17,7 +17,7 @@ const aiHeaders = (): Record<string, string> => {
   return headers;
 };
 
-interface AnalyzeResult {
+export interface AnalyzeResult {
   faceCount: number;
   lookingAway: boolean;
   headYaw?: number;
@@ -48,6 +48,10 @@ interface AnalyzeResult {
     note: string | null;
     observations: Array<{ ts: number; text: string }>;
   } | null;
+  // Which engine produced this reading (set client-side; the server never sends it):
+  // 'browser' = MediaPipe in the candidate's browser (services/browserProctor.ts),
+  // 'server'  = python_ai /analyze. Recorded in violation metadata as aiEngine.
+  engine?: 'browser' | 'server';
 }
 
 interface EnrollResult {
@@ -64,6 +68,11 @@ interface VerifyResult {
 }
 
 async function _post<T>(endpoint: string, body: unknown, timeoutMs = 8000): Promise<T | null> {
+  return (await _postStatus<T>(endpoint, body, timeoutMs)).data;
+}
+
+/** Like _post, but also reports the HTTP status (0 = network error / aborted) for backoff. */
+async function _postStatus<T>(endpoint: string, body: unknown, timeoutMs = 8000): Promise<{ data: T | null; status: number }> {
   // Bound every call with an AbortController. Without this, a frame sent while the AI service is
   // under heavy load would hang until the PHP proxy's 25 s timeout, stalling the whole detection
   // loop (single-flight) — so proctoring effectively froze under load. Abort early and move on.
@@ -76,10 +85,10 @@ async function _post<T>(endpoint: string, body: unknown, timeoutMs = 8000): Prom
       body: JSON.stringify(body),
       signal: controller.signal,
     });
-    if (!res.ok) return null;
-    return (await res.json()) as T;
+    if (!res.ok) return { data: null, status: res.status };
+    return { data: (await res.json()) as T, status: res.status };
   } catch {
-    return null;
+    return { data: null, status: 0 };
   } finally {
     clearTimeout(timer);
   }
@@ -157,6 +166,29 @@ export const analyzeFrame = async (
     enrollDescriptor: enrollDescriptor ?? null,
     sessionKey: sessionKey ?? null,
   }, 5000);
+};
+
+/**
+ * Server analysis with the HTTP status, for callers that back off on 429 / 503
+ * (services/proctorEngine.ts). `skipObjects` asks the server not to run its object detector on
+ * this frame (identity-only checks); older servers ignore the field.
+ */
+export const analyzeFrameWithStatus = async (
+  video: HTMLVideoElement,
+  enrollDescriptor: number[] | null,
+  sessionKey: string | null,
+  opts?: { skipObjects?: boolean },
+): Promise<{ result: AnalyzeResult | null; status: number }> => {
+  const frame = captureFrameBase64(video);
+  if (!frame) return { result: null, status: 0 };
+  const { data, status } = await _postStatus<AnalyzeResult>('analyze', {
+    image: frame,
+    enrollDescriptor: enrollDescriptor ?? null,
+    sessionKey: sessionKey ?? null,
+    ...(opts?.skipObjects ? { skipObjects: true } : {}),
+  }, 5000);
+  if (data) data.engine = 'server';
+  return { result: data, status };
 };
 
 /** Enroll student face using the Python AI service (single frame). */

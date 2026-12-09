@@ -5,7 +5,8 @@ import { Pagination, usePagination } from './Pagination';
 import { groupViolationEpisodes, formatEpisodeDuration } from '../../services/violationEpisodes';
 import { violationDisplayLabel, countingLabel } from '../../services/violationLabels';
 import { EvidenceLightbox, EvidenceThumb, useEvidenceImages, type EvidenceDetails } from './EvidenceViewer';
-import { AccessRequestRecord, Exam, Student } from '../../types';
+import { EvidenceClipPlayer, PlayClipButton, useIncidentClips } from './EvidenceClipPlayer';
+import { AccessRequestRecord, EvidenceClip, Exam, Student } from '../../types';
 
 type ViolationFeedItem = {
   id: number;
@@ -47,6 +48,7 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
   const [accessRequests, setAccessRequests] = useState<AccessRequestRecord[]>([]);
   const [requestBusyId, setRequestBusyId] = useState<number | null>(null);
   const [evidenceView, setEvidenceView] = useState<EvidenceDetails | null>(null);
+  const [clipView, setClipView] = useState<{ clip: EvidenceClip; title: string; candidate: string; exam: string } | null>(null);
   const [search, setSearch] = useState('');
   const [selectedStudentId, setSelectedStudentId] = useState<string | null>(null);
   const [selectedExamId, setSelectedExamId] = useState<string | null>(null);
@@ -262,6 +264,11 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
   const feedPaging = usePagination(filtered, `${search}|${selectedStudentId}|${selectedExamId}`);
   // Evidence images for the incidents on the current page only.
   const evidenceImages = useEvidenceImages(feedPaging.pageItems.map(a => a.evidenceId).filter((id): id is string => !!id));
+  // Evidence clips (exam recording mode "Evidence clips") for the incidents on the current page.
+  const incidentClips = useIncidentClips(feedPaging.pageItems.map(a => ({
+    incidentId: typeof a.metadata?.incidentId === 'string' ? a.metadata.incidentId : null,
+    at: a.timestamp,
+  })));
   const studentPaging = usePagination(studentStats, search, 10);
   const examPaging = usePagination(examStats, search, 9);
   const requestPaging = usePagination(requestsSorted, '', 10);
@@ -686,6 +693,13 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
                         })}
                       />
                     )}
+                    {typeof alert.metadata?.incidentId === 'string' && (
+                      <PlayClipButton
+                        className="mt-2"
+                        clip={incidentClips[alert.metadata.incidentId]}
+                        onPlay={clip => setClipView({ clip, title: alert.label, candidate, exam: exam?.title || alert.examId })}
+                      />
+                    )}
                   </div>
                 </div>
               );
@@ -703,6 +717,13 @@ export const SecurityFeed: React.FC<{ exams: Exam[]; students: Student[] }> = ({
       </div>
 
       <EvidenceLightbox evidence={evidenceView} onClose={() => setEvidenceView(null)} />
+      <EvidenceClipPlayer
+        clip={clipView?.clip ?? null}
+        title={clipView?.title}
+        candidate={clipView?.candidate}
+        exam={clipView?.exam}
+        onClose={() => setClipView(null)}
+      />
     </div>
   );
 };

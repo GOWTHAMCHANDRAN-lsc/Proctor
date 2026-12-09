@@ -111,30 +111,72 @@ if ($base === 'analyze' && $examClaims !== null && $body !== '' && $body !== fal
         $body = (string)json_encode($json, JSON_UNESCAPED_SLASHES);
     }
 }
-// Slightly above the browser's own abort (services/aiProctor.ts: 5 s analyze, 8 s verify, 12 s batch
-// enroll). PHP can't see that the browser gave up, so a longer timeout just kept an FPM worker
-// blocked on a frame nobody was waiting for — under load that starves every other PHP API.
-$timeout = $base === 'enroll' ? 14 : 10;
+/** A value from .env (KEY=value, optional "quotes"); this file doesn't load _bootstrap.php. */
+function ai_proxy_env(string $key, string $default = ''): string {
+    static $lines = null;
+    if ($lines === null) {
+        $envFile = __DIR__ . '/../.env';
+        $lines = is_readable($envFile) ? (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) ?: []) : [];
+    }
+    foreach ($lines as $line) {
+        $line = trim($line);
+        if (strncmp($line, $key . '=', strlen($key) + 1) === 0) {
+            $value = trim(substr($line, strlen($key) + 1));
+            if ($value !== '' && ($value[0] === '"' || $value[0] === "'") && substr($value, -1) === $value[0]) $value = substr($value, 1, -1);
+            return $value;
+        }
+    }
+    return $default;
+}
 
+// Hard caps on how long one call may hold this PHP-FPM worker: 1 s to connect to the local AI service
+// (it is on 127.0.0.1 — anything slower means it is down or saturated) and 4 s in total. The browser
+// waits longer than that, but PHP can't see that it gave up, and with ~1,000 candidates a few slow
+// frames per worker used to starve every other PHP endpoint. Tunable (AI_PROXY_TIMEOUT_MS, at most 10 s;
+// AI_PROXY_CONNECT_TIMEOUT_MS, at most 3 s) — not per endpoint, so no call can exceed it.
+$timeoutMs = max(1000, min(10000, (int)ai_proxy_env('AI_PROXY_TIMEOUT_MS', '4000')));
+$connectMs = max(200, min(3000, (int)ai_proxy_env('AI_PROXY_CONNECT_TIMEOUT_MS', '1000')));
+
+$upstreamRetryAfter = null;
 $ch = curl_init($aiUrl);
 curl_setopt_array($ch, [
-    CURLOPT_RETURNTRANSFER => true,
-    CURLOPT_TIMEOUT        => $timeout,
-    CURLOPT_CONNECTTIMEOUT => 5,
-    CURLOPT_CUSTOMREQUEST  => $method,
-    CURLOPT_HTTPHEADER     => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS     => ($method === 'POST' && $body !== '') ? $body : null,
+    CURLOPT_RETURNTRANSFER    => true,
+    CURLOPT_TIMEOUT_MS        => $timeoutMs,
+    CURLOPT_CONNECTTIMEOUT_MS => $connectMs,
+    CURLOPT_NOSIGNAL          => true, // required for sub-second timeouts on some libcurl builds
+    CURLOPT_CUSTOMREQUEST     => $method,
+    CURLOPT_HTTPHEADER        => ['Content-Type: application/json'],
+    CURLOPT_POSTFIELDS        => ($method === 'POST' && $body !== '') ? $body : null,
+    CURLOPT_HEADERFUNCTION    => static function ($curl, string $header) use (&$upstreamRetryAfter): int {
+        if (stripos($header, 'Retry-After:') === 0) {
+            $upstreamRetryAfter = trim(substr($header, 12));
+        }
+        return strlen($header);
+    },
 ]);
 
 $result  = curl_exec($ch);
 $status  = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+$errno   = curl_errno($ch);
 $err     = curl_error($ch);
 curl_close($ch);
 
 if ($result === false) {
+    // Connect failure or timeout: tell the page to back off rather than retry at once.
     http_response_code(503);
-    echo json_encode(['error' => 'AI service unavailable: ' . $err]);
+    header('Retry-After: 2');
+    echo json_encode([
+        'error' => $errno === CURLE_OPERATION_TIMEDOUT ? 'AI service busy (timed out).' : 'AI service unavailable: ' . $err,
+        'retryAfter' => 2,
+    ]);
     exit;
+}
+
+if ($status === 429 || $status === 503) {
+    // The AI service is shedding load: pass its status (and back-off hint) straight through so the
+    // page slows down instead of hammering it.
+    $retry = ($upstreamRetryAfter !== null && preg_match('/^\d{1,4}$/', $upstreamRetryAfter) === 1) ? (int)$upstreamRetryAfter : 2;
+    header('Retry-After: ' . $retry);
 }
 
 http_response_code($status > 0 ? $status : 200);

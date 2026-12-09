@@ -125,11 +125,21 @@ for _ in range(POOL_SIZE):
         cv2.FaceRecognizerSF.create(str(MODELS_DIR / "face_recognition_sface.onnx"), ""),
     ))
 
+# /analyze waits at most this long for a free model slot, then answers 429 instead of queueing.
+# A queued frame is stale by the time it runs and holds a PHP-FPM worker (ai_proxy.php) the whole
+# time; the browser backs off on 429 (services/proctorEngine.ts). /enroll and /verify still wait.
+ANALYZE_SLOT_WAIT_SEC = float(os.getenv("PROCTOR_SLOT_WAIT", "0.2") or 0.2)
+
+
 @contextmanager
-def _borrow(pool: "_queue.Queue"):
+def _borrow(pool: "_queue.Queue", timeout: float | None = None):
     """Check out a model bundle for the duration of one inference, then return it to the pool.
-    Blocks if all instances are busy — this naturally bounds concurrency to POOL_SIZE."""
-    item = pool.get()
+    Blocks if all instances are busy — this naturally bounds concurrency to POOL_SIZE. With a
+    timeout, gives up after that many seconds with HTTP 429 (busy) instead."""
+    try:
+        item = pool.get() if timeout is None else pool.get(timeout=timeout)
+    except _queue.Empty:
+        raise HTTPException(429, "AI service busy, retry shortly.", headers={"Retry-After": "5"}) from None
     try:
         yield item
     finally:
@@ -381,6 +391,9 @@ class AnalyzeRequest(BaseModel):
     image: str
     enrollDescriptor: list[float] | None = None
     sessionKey: str | None = None
+    # Identity-only checks (the browser runs its own face/object models) skip the object detector.
+    # The frame then is not an object reading: phone/object windows are left untouched.
+    skipObjects: bool = False
 
 
 class EnrollRequest(BaseModel):
@@ -554,11 +567,12 @@ def _cosine(a: list[float], b: list[float]) -> float:
     return cos if np.isfinite(cos) else -1.0
 
 
-def _detect(rgb: np.ndarray, with_objects: bool = True):
+def _detect(rgb: np.ndarray, with_objects: bool = True, wait: float | None = None):
     """Run MediaPipe face + object models on a pooled instance (concurrent across requests).
-    /enroll and /verify only need faces, so they skip the (costlier) object detector."""
+    /enroll and /verify only need faces, so they skip the (costlier) object detector.
+    `wait`: max seconds to wait for a free slot before HTTP 429 (None = wait indefinitely)."""
     mpimg = _mp_image(rgb)
-    with _borrow(_mp_pool) as (face_landmarker, object_detector):
+    with _borrow(_mp_pool, wait) as (face_landmarker, object_detector):
         faces = face_landmarker.detect(mpimg)
         objects = object_detector.detect(mpimg) if with_objects else None
     return faces, objects
@@ -804,7 +818,8 @@ def health() -> dict:
 @app.post("/analyze")
 def analyze(req: AnalyzeRequest) -> dict:
     rgb = _decode_rgb(req.image)
-    faces, objects = _detect(rgb)  # heavy inference runs outside any session lock
+    # heavy inference runs outside any session lock; 429 if no model slot frees up quickly
+    faces, objects = _detect(rgb, with_objects=not req.skipObjects, wait=ANALYZE_SLOT_WAIT_SEC)
     st = _get_session(req.sessionKey)
     # Frames of one session are applied to its state one at a time (see SessionState.lock);
     # different sessions still run fully in parallel.
@@ -982,7 +997,7 @@ def _analyze_frame(req: AnalyzeRequest, rgb: np.ndarray, faces, objects,
     phone_best = 0.0
     phone_rejects: list[str] = []
     anomaly_objects: list[dict] = []
-    for det in objects.detections:
+    for det in (objects.detections if objects is not None else []):
         cat = det.categories[0]
         name = (cat.category_name or "").lower().strip()
         score = float(cat.score)
@@ -1002,7 +1017,9 @@ def _analyze_frame(req: AnalyzeRequest, rgb: np.ndarray, faces, objects,
     # (no waiting for it to persist). The temporal buffer only adds a second path so a weaker but
     # repeated detection still counts. Both paths run on geometry-filtered boxes only.
     phone_detected = False
-    if st is not None:
+    if objects is None:
+        pass  # skipObjects: no object reading this frame — leave the phone window untouched
+    elif st is not None:
         st.phone_flags.append(phone_raw)
         sustained_phone, _ = _sustained(st.phone_flags, need_frac=0.6)
         phone_detected = phone_best >= PHONE_FIRE_SCORE or sustained_phone
@@ -1020,7 +1037,7 @@ def _analyze_frame(req: AnalyzeRequest, rgb: np.ndarray, faces, objects,
     # a dark rectangle — the #1 anomaly false positive. A real unauthorized item stays in frame,
     # so require the detection to persist across the smoothing window before flagging.
     anomaly_confirmed = bool(anomaly_objects)
-    if st is not None:
+    if st is not None and objects is not None:
         st.anomaly_flags.append(bool(anomaly_objects))
         sustained_anom, _ = _sustained(st.anomaly_flags, need_frac=0.6)
         anomaly_confirmed = bool(anomaly_objects) and sustained_anom

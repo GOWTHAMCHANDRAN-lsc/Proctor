@@ -1,7 +1,7 @@
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { Batch, Exam, ExamMailKind, Question, QuestionType, Student, NotificationTemplate, UserRole, CompanyDirectoryRecord } from '../../types';
 import { Plus, Trash2, Save, FileSpreadsheet, Upload, Download, CheckCircle, AlertCircle, Share2, Calendar, Clock, XCircle, FileWarning, Users, Search, Lock, Mail, Send, Loader2, Shuffle, Bell, ListOrdered, Eye, Copy, Monitor, Tablet, Smartphone, Pencil, Award, Library, Camera, Mic, Maximize, ShieldCheck, ShieldOff, Info, MessageCircle, BarChart3 } from 'lucide-react';
-import type { AutoNotification, DeviceType, NotificationConfig, NotifyJob, ProctoringMode, QuestionBank, QuestionBankDetail, WhatsAppStatus } from '../../types';
+import type { AutoNotification, DeviceType, NotificationConfig, NotifyJob, ProctoringMode, QuestionBank, QuestionBankDetail, RecordingMode, WhatsAppStatus } from '../../types';
 import {
   AutoNotificationsEditor, autoNotificationBadge, autoNotificationProblems, autoNotificationsPayload, copyAutoNotifications, prepareAutoNotificationsForEdit,
 } from './AutoNotificationsEditor';
@@ -260,6 +260,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
       endAtExamClose: false,
       lateEntryEnabled: false,
       lateEntryMinutes: LATE_ENTRY_DEFAULT_MINUTES,
+      recordingMode: 'CLIPS',
       reconnectLimit: d.reconnectLimit,
       passPercent: d.passPercent,
       proctoringConfig: {
@@ -429,6 +430,18 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
   const proctoringMode: ProctoringMode = proctoringConfig.mode === 'UNPROCTORED' ? 'UNPROCTORED' : 'PROCTORED';
   const isUnproctored = proctoringMode === 'UNPROCTORED';
   const autoTerminate = proctoringConfig.autoTerminate !== false;
+  const recordingMode: RecordingMode = newExam.recordingMode === 'FULL' ? 'FULL' : 'CLIPS';
+  // Free disk on the recording server, shown when Full recording is picked (recordings.php refuses to
+  // START a full recording below the threshold and records evidence clips instead).
+  const [recordingCapacity, setRecordingCapacity] = useState<{ freeGb: number | null; minFreeGb: number } | null>(null);
+  useEffect(() => {
+    if (!isCreating || recordingMode !== 'FULL' || isUnproctored) return;
+    let alive = true;
+    apiGet<{ freeGb: number | null; minFreeGb: number }>('recordings.php?mode=capacity')
+      .then(res => { if (alive && res) setRecordingCapacity({ freeGb: res.freeGb ?? null, minFreeGb: Number(res.minFreeGb) || 20 }); })
+      .catch(() => { /* informational only */ });
+    return () => { alive = false; };
+  }, [isCreating, recordingMode, isUnproctored]);
 
   const patchProctoring = (patch: Partial<Exam['proctoringConfig']>) =>
     setNewExam(prev => ({ ...prev, proctoringConfig: { ...defaultProctoringConfig, ...(prev.proctoringConfig || {}), ...patch } }));
@@ -1385,6 +1398,7 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
         endAtExamClose: exam.endAtExamClose ?? false,
         lateEntryEnabled: exam.lateEntryEnabled ?? false,
         lateEntryMinutes: clampLateEntryMinutes(exam.lateEntryMinutes),
+        recordingMode: exam.recordingMode === 'FULL' ? 'FULL' : 'CLIPS',
         reconnectLimit: exam.reconnectLimit ?? 0,
         passPercent: exam.passPercent ?? 60,
         proctoringConfig: {
@@ -3137,6 +3151,49 @@ export const ExamManager: React.FC<ExamManagerProps> = ({ students: propStudents
                       {!proctoringConfig.cameraRequired && (
                         <p className="text-[11px] text-amber-600 mt-2 flex items-start gap-1">
                           <AlertCircle size={12} className="shrink-0 mt-px" /> Camera off — no face, gaze or object checks will run for this exam.
+                        </p>
+                      )}
+                    </div>
+
+                    <div>
+                      <p className="text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">Recording</p>
+                      <div role="radiogroup" aria-label="Recording" className="space-y-2">
+                        {([
+                          { id: 'CLIPS', label: 'Evidence clips (recommended — for large exams)', hint: 'Records ~30–45 s around each incident plus a camera + screen snapshot every minute — light on bandwidth and storage.' },
+                          { id: 'FULL', label: 'Full recording (small, high-stakes groups)', hint: 'Records the whole attempt as one screen + camera video — typically 10–20x the upload and storage of evidence clips.' },
+                        ] as { id: RecordingMode; label: string; hint: string }[]).map(opt => {
+                          const active = recordingMode === opt.id;
+                          return (
+                            <button
+                              key={opt.id}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              onClick={() => setNewExam(prev => ({ ...prev, recordingMode: opt.id }))}
+                              className={`w-full flex items-start gap-2 text-left px-3 py-2.5 rounded-lg border transition-all ${
+                                active ? 'border-[var(--lsc-primary)] bg-blue-50 ring-1 ring-[var(--lsc-primary)]/30' : 'border-slate-200 bg-white hover:border-slate-300'
+                              }`}
+                            >
+                              <span className={`mt-1 w-3.5 h-3.5 rounded-full border-2 shrink-0 ${active ? 'border-[var(--lsc-primary)] bg-[var(--lsc-primary)]' : 'border-slate-300 bg-white'}`} aria-hidden="true" />
+                              <span className="flex-1 min-w-0">
+                                <span className={`block text-sm font-medium ${active ? 'text-slate-900' : 'text-slate-600'}`}>{opt.label}</span>
+                                <span className="block text-[10px] text-slate-500 leading-tight mt-0.5">{opt.hint}</span>
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {!proctoringConfig.cameraRequired && (
+                        <p className="text-[11px] text-slate-500 mt-2 flex items-start gap-1">
+                          <Info size={12} className="shrink-0 mt-px" /> Nothing is recorded while the camera is off.
+                        </p>
+                      )}
+                      {recordingMode === 'FULL' && recordingCapacity && recordingCapacity.freeGb !== null && (
+                        <p className={`text-[11px] mt-2 flex items-start gap-1 ${recordingCapacity.freeGb < recordingCapacity.minFreeGb ? 'text-amber-600' : 'text-slate-500'}`}>
+                          <AlertCircle size={12} className="shrink-0 mt-px" />
+                          {recordingCapacity.freeGb < recordingCapacity.minFreeGb
+                            ? `The server has only ${recordingCapacity.freeGb.toFixed(1)} GB free — full recording needs ${recordingCapacity.minFreeGb} GB, so attempts will record evidence clips instead until space is freed.`
+                            : `Server free space: ${recordingCapacity.freeGb.toFixed(1)} GB. Full recording uses about 220 MB per candidate-hour; below ${recordingCapacity.minFreeGb} GB new attempts fall back to evidence clips.`}
                         </p>
                       )}
                     </div>

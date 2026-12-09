@@ -1,7 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Radio, Users, ShieldAlert, Eye, EyeOff, Smartphone, UserX, UsersRound, Mic, Search, X, Wifi, WifiOff } from 'lucide-react';
 import { apiGet, apiPost } from '../../services/api';
-import { Pagination, usePagination } from './Pagination';
+import { Pagination, PaginationState } from './Pagination';
 import { Exam, Student } from '../../types';
 
 interface LiveProctoringProps {
@@ -31,7 +31,8 @@ interface LiveItem {
   frameUrl: string;
 }
 
-const POLL_MS = 2000;       // grid roster refresh — matches the student's idle ~2s snapshot push
+const POLL_MS = 3000;       // grid roster refresh (candidates push an idle frame every ~5s)
+const PAGE_SIZE = 12;       // tiles per page — the server returns only this page
 const FOCUS_FRAME_MS = 400; // focused modal: pull the freshest frame ~2.5x/s for near-video playback
 const WATCH_PING_MS = 2000; // re-tell the server we're watching (its watch flag has a few-second TTL)
 
@@ -71,7 +72,18 @@ const elapsed = (from: number | null) => {
   return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 };
 
+interface WallResponse {
+  live: LiveItem[];
+  total?: number;
+  page?: number;
+  pageSize?: number;
+  counts?: { total: number; online: number; flagged: number };
+  exams?: string[];
+  focused?: LiveItem | null;
+}
+
 // Rank a candidate's risk so the most suspicious tiles bubble to the top of the wall.
+// The server ranks the same way (live_risk_rank() in api/live.php) — keep the two in step.
 // The AI service computes a session-aware risk score (0-100, decaying) from behaviour
 // patterns over minutes — prefer it. The instant-flag heuristic remains as a fallback
 // for sessions whose pushes predate the v7 engine.
@@ -106,8 +118,16 @@ const riskBadgeCls = (level: string | null, score: number): string => {
 };
 
 export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students }) => {
+  // The current page of tiles only: the server filters, ranks and pages the roster (api/live.php
+  // mode=wall&paged=1) so a 1,000-candidate wall no longer ships every candidate on every poll.
   const [items, setItems] = useState<LiveItem[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(0); // 0-based, as Pagination expects
+  const [counts, setCounts] = useState({ total: 0, online: 0, flagged: 0 });
+  const [liveExamIds, setLiveExamIds] = useState<string[]>([]);
+  const [focusedServer, setFocusedServer] = useState<LiveItem | null>(null);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [selectedExamId, setSelectedExamId] = useState('ALL');
   const [flaggedOnly, setFlaggedOnly] = useState(false);
   const [focused, setFocused] = useState<LiveItem | null>(null);
@@ -120,17 +140,54 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
   const inFlightRef = useRef(false);
   const mountedRef = useRef(true);
 
+  // Latest query parameters, read by the polling interval.
+  const queryRef = useRef('');
+  const focusedIdRef = useRef<number | null>(null);
+  focusedIdRef.current = focused?.sessionId ?? null;
+  queryRef.current = new URLSearchParams({
+    mode: 'wall',
+    paged: '1',
+    page: String(page + 1),
+    pageSize: String(PAGE_SIZE),
+    examId: selectedExamId,
+    flagged: flaggedOnly ? '1' : '0',
+    q: debouncedSearch.trim(),
+  }).toString();
+
+  const pendingRef = useRef(false);
   const load = async () => {
-    if (inFlightRef.current) return;
+    if (inFlightRef.current) {
+      pendingRef.current = true; // parameters changed mid-request: fetch again when it lands
+      return;
+    }
     inFlightRef.current = true;
     try {
-      const res = await apiGet<{ live: LiveItem[] }>('live.php?mode=wall');
-      if (mountedRef.current) setItems(Array.isArray(res?.live) ? res.live : []);
+      const focusId = focusedIdRef.current;
+      const query = queryRef.current;
+      const res = await apiGet<WallResponse>(`live.php?${query}${focusId ? `&focus=${focusId}` : ''}`);
+      // A response for parameters the proctor has since changed (page, filter) is dropped.
+      if (mountedRef.current && query === queryRef.current) {
+        const live = Array.isArray(res?.live) ? res.live : [];
+        setItems(live);
+        setTotal(typeof res?.total === 'number' ? res.total : live.length);
+        if (typeof res?.page === 'number') setPage(Math.max(0, res.page - 1));
+        setCounts(res?.counts ?? {
+          total: live.length,
+          online: live.filter(i => i.online).length,
+          flagged: live.filter(i => riskScore(i) >= 30).length,
+        });
+        setLiveExamIds(Array.isArray(res?.exams) ? res.exams : Array.from(new Set(live.map(i => i.examId))));
+        setFocusedServer(res?.focused ?? null);
+      }
     } catch (e) {
       console.error('Failed to load live wall:', e);
     } finally {
       inFlightRef.current = false;
       if (mountedRef.current) setLoaded(true);
+      if (pendingRef.current && mountedRef.current) {
+        pendingRef.current = false;
+        void load();
+      }
     }
   };
 
@@ -148,6 +205,20 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, []);
+
+  // Search is sent to the server: wait for a pause in typing.
+  useEffect(() => {
+    const id = window.setTimeout(() => setDebouncedSearch(search), 300);
+    return () => window.clearTimeout(id);
+  }, [search]);
+
+  // A filter change starts from the first page.
+  useEffect(() => { setPage(0); }, [debouncedSearch, selectedExamId, flaggedOnly]);
+
+  // Page / filter changed: fetch now instead of waiting for the next poll.
+  useEffect(() => {
+    void load();
+  }, [page, debouncedSearch, selectedExamId, flaggedOnly]);
 
   // Escape closes the enlarged candidate view.
   useEffect(() => {
@@ -175,42 +246,42 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
   const examTitle = (id: string) => exams.find(e => e.id === id)?.title || id;
 
   const examOptions = useMemo(() => {
-    const ids = new Set<string>(items.map(i => i.examId));
+    const ids = new Set<string>(liveExamIds);
     // Keep the selected exam listed even after its last candidate drops off the wall. Otherwise the
     // <select> silently showed "All Exams" while the hidden filter still emptied the wall.
     if (selectedExamId !== 'ALL') ids.add(selectedExamId);
     return Array.from(ids).map(id => ({ id, label: examTitle(id) })).sort((a, b) => a.label.localeCompare(b.label));
-  }, [items, exams, selectedExamId]);
+  }, [liveExamIds, exams, selectedExamId]);
 
-  const visible = useMemo(() => {
-    const term = search.trim().toLowerCase();
-    return items
-      .filter(i => {
-        if (selectedExamId !== 'ALL' && i.examId !== selectedExamId) return false;
-        if (flaggedOnly && riskScore(i) < 30) return false;
-        if (term) {
-          return (
-            studentName(i.studentId).toLowerCase().includes(term) ||
-            i.studentId.toLowerCase().includes(term) ||
-            examTitle(i.examId).toLowerCase().includes(term)
-          );
-        }
-        return true;
-      })
-      .sort((a, b) => riskScore(b) - riskScore(a) || (b.updatedAt || 0) - (a.updatedAt || 0));
-  }, [items, search, selectedExamId, flaggedOnly, students, exams]);
+  // Already filtered, ranked and paged by the server; re-sorted only so a tile order never flickers
+  // between a poll and the next.
+  const visible = useMemo(
+    () => [...items].sort((a, b) => riskScore(b) - riskScore(a) || (b.updatedAt || 0) - (a.updatedAt || 0)),
+    [items],
+  );
 
-  // A live wall of 1,000 candidates paints thousands of thumbnails per refresh — page the tiles so a
-  // proctor sees a grid they can actually scan. Pinned to a grid-friendly size.
-  const paging = usePagination(visible, `${search}|${selectedExamId}|${flaggedOnly}`, 12);
+  // Server-side paging, presented through the shared Pagination control.
+  const totalPages = Math.max(1, Math.ceil(total / PAGE_SIZE));
+  const currentPage = Math.min(page, totalPages - 1);
+  const paging: PaginationState<LiveItem> = {
+    pageItems: visible,
+    page: currentPage,
+    setPage: (p: number) => setPage(Math.max(0, Math.min(p, totalPages - 1))),
+    pageSize: PAGE_SIZE,
+    setPageSize: () => {},
+    total,
+    totalPages,
+    from: total === 0 ? 0 : currentPage * PAGE_SIZE + 1,
+    to: Math.min(total, currentPage * PAGE_SIZE + visible.length),
+  };
 
-  const stats = useMemo(() => ({
-    total: items.length,
-    online: items.filter(i => i.online).length,
-    flagged: items.filter(i => riskScore(i) >= 30).length,
-  }), [items]);
+  const stats = counts;
 
-  const focusedFresh = focused ? items.find(i => i.sessionId === focused.sessionId) || focused : null;
+  const focusedFresh = focused
+    ? items.find(i => i.sessionId === focused.sessionId)
+      || (focusedServer && focusedServer.sessionId === focused.sessionId ? focusedServer : null)
+      || focused
+    : null;
 
   return (
     <div className="space-y-6">
@@ -271,7 +342,7 @@ export const LiveProctoring: React.FC<LiveProctoringProps> = ({ exams, students 
         <div className="lsc-panel p-12 text-center text-slate-400">
           {!loaded
             ? 'Loading live wall…'
-            : items.length > 0
+            : counts.total > 0
               ? 'No candidates match the current filters.'
               : 'No active candidates are being proctored right now.'}
         </div>

@@ -27,38 +27,6 @@ function has_index(PDO $pdo, string $table, string $indexName): bool {
     return ((int)($row['cnt'] ?? 0)) > 0;
 }
 
-function ensure_student_batch_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS batches (
-      id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      company_id  INT NOT NULL DEFAULT 1,
-      name        VARCHAR(255) NOT NULL,
-      description TEXT NULL,
-      created_at  TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      UNIQUE KEY uq_batches_company_name (company_id, name)
-    ) ENGINE=InnoDB");
-
-    if (!has_column($pdo, 'students', 'batch_id')) {
-        $pdo->exec("ALTER TABLE students ADD COLUMN batch_id BIGINT UNSIGNED NULL");
-    }
-
-    if (!has_index($pdo, 'students', 'idx_students_company_batch')) {
-        $pdo->exec("ALTER TABLE students ADD INDEX idx_students_company_batch (company_id, batch_id)");
-    }
-}
-
-// Biometric enrollment columns (shared with enrollment.php). Idempotent.
-function ensure_student_enrollment_schema(PDO $pdo): void {
-    if (!has_column($pdo, 'students', 'face_descriptor')) {
-        $pdo->exec("ALTER TABLE students ADD COLUMN face_descriptor TEXT NULL");
-    }
-    if (!has_column($pdo, 'students', 'face_photo')) {
-        $pdo->exec("ALTER TABLE students ADD COLUMN face_photo MEDIUMTEXT NULL");
-    }
-    if (!has_column($pdo, 'students', 'enrolled_at')) {
-        $pdo->exec("ALTER TABLE students ADD COLUMN enrolled_at TIMESTAMP NULL DEFAULT NULL");
-    }
-}
-
 function normalize_company_label(int $companyId): string {
     return 'Company ' . $companyId;
 }
@@ -201,8 +169,11 @@ function humanize_student_error(Throwable $e, string $registrationId, string $em
 $method = $_SERVER['REQUEST_METHOD'];
 $schemaReady = true;
 try {
-    ensure_student_batch_schema($pdo);
-    ensure_student_batches_schema($pdo);
+    // Registered in api/_schema.php ('students'): runs only while the schema marker is stale.
+    if (!pg_schema_is_current()) {
+        ensure_student_batch_schema($pdo);
+        ensure_student_batches_schema($pdo);
+    }
 } catch (Throwable $e) {
     $schemaReady = false;
 }
@@ -211,7 +182,9 @@ try {
 // column can't be added, mobile is simply not stored or returned.
 $GLOBALS['pg_students_mobile_ready'] = false;
 try {
-    $GLOBALS['pg_students_mobile_ready'] = !empty(ensure_whatsapp_schema($pdo)['studentsMobile']);
+    $GLOBALS['pg_students_mobile_ready'] = pg_schema_is_current()
+        ? db_column_exists($pdo, 'students', 'mobile')
+        : !empty(ensure_whatsapp_schema($pdo)['studentsMobile']);
 } catch (Throwable $e) {
     $GLOBALS['pg_students_mobile_ready'] = false;
 }
@@ -222,8 +195,12 @@ $mobileCountryCode = substr((string)preg_replace('/\D+/', '', (string)pg_env('WH
 
 $enrollReady = false;
 try {
-    ensure_student_enrollment_schema($pdo);
-    $enrollReady = has_column($pdo, 'students', 'enrolled_at');
+    if (pg_schema_is_current()) {
+        $enrollReady = db_column_exists($pdo, 'students', 'enrolled_at');
+    } else {
+        ensure_student_enrollment_schema($pdo);
+        $enrollReady = has_column($pdo, 'students', 'enrolled_at');
+    }
 } catch (Throwable $e) {
     $enrollReady = false;
 }

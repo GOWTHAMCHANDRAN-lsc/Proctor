@@ -1,6 +1,12 @@
 <?php
 declare(strict_types=1);
 
+// mode=frame (the wall's <img> tiles) never touches the database: the signed URL names the company
+// and session, and the frame's file path is derived from those. Skip the DB connection entirely.
+if (($_SERVER['REQUEST_METHOD'] ?? '') === 'GET' && strtolower(trim((string)($_GET['mode'] ?? ''))) === 'frame') {
+    define('PG_BOOTSTRAP_NO_DB', true);
+}
+
 require __DIR__ . '/_bootstrap.php';
 
 /**
@@ -24,48 +30,6 @@ function live_datetime_to_ms(?string $dt): ?int {
     $ts = strtotime($dt);
     if ($ts === false) return null;
     return (int)($ts * 1000);
-}
-
-function live_table_exists(PDO $pdo): bool {
-    static $exists = null;
-    if ($exists !== null) return $exists;
-    $stmt = $pdo->prepare("SELECT 1 FROM information_schema.TABLES
-                           WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'live_proctor_frames' LIMIT 1");
-    $stmt->execute();
-    $exists = (bool)$stmt->fetchColumn();
-    $stmt->closeCursor();
-    return $exists;
-}
-
-function ensure_live_schema(PDO $pdo): bool {
-    if (live_table_exists($pdo)) return true;
-    try {
-        $pdo->exec("CREATE TABLE IF NOT EXISTS live_proctor_frames (
-          session_id          BIGINT UNSIGNED NOT NULL PRIMARY KEY,
-          company_id          INT NOT NULL DEFAULT 1,
-          exam_id             VARCHAR(64) NOT NULL,
-          student_id          VARCHAR(64) NOT NULL,
-          face_count          INT NULL,
-          gaze_away           TINYINT(1) NOT NULL DEFAULT 0,
-          eyes_closed         TINYINT(1) NOT NULL DEFAULT 0,
-          mouth_open          TINYINT(1) NOT NULL DEFAULT 0,
-          phone               TINYINT(1) NOT NULL DEFAULT 0,
-          multiple_faces      TINYINT(1) NOT NULL DEFAULT 0,
-          risk_score          INT NULL,
-          risk_level          VARCHAR(8) NULL,
-          ai_note             VARCHAR(255) NULL,
-          last_violation_type VARCHAR(32) NULL,
-          last_violation_at   TIMESTAMP NULL DEFAULT NULL,
-          frame_path          VARCHAR(1024) NOT NULL,
-          size_bytes          INT NOT NULL DEFAULT 0,
-          started_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-          updated_at          TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-          INDEX idx_live_company_updated (company_id, updated_at)
-        ) ENGINE=InnoDB");
-    } catch (Throwable $e) {
-        // fall through to re-check (DB user may lack CREATE but table already present)
-    }
-    return live_table_exists($pdo);
 }
 
 function live_storage_root(): string {
@@ -97,79 +61,97 @@ function live_decode_jpeg(?string $dataUrl): ?string {
     return $bytes;
 }
 
-$method = $_SERVER['REQUEST_METHOD'];
-$schemaReady = ensure_live_schema($pdo);
-if ($schemaReady) {
-    // v7 virtual-proctor fields on pre-existing installs.
-    db_add_column_if_missing($pdo, 'live_proctor_frames', 'risk_score', "INT NULL AFTER multiple_faces");
-    db_add_column_if_missing($pdo, 'live_proctor_frames', 'risk_level', "VARCHAR(8) NULL AFTER risk_score");
-    db_add_column_if_missing($pdo, 'live_proctor_frames', 'ai_note', "VARCHAR(255) NULL AFTER risk_level");
-    // When a proctor opens a candidate we set this a few seconds ahead; while it's in the future the
-    // student's push loop switches to a high frame-rate so the focused view looks like live video.
-    db_add_column_if_missing($pdo, 'live_proctor_frames', 'watched_until', "TIMESTAMP NULL DEFAULT NULL AFTER ai_note");
+/** Where PUSH writes a session's latest frame (also what mode=frame serves). */
+function live_frame_path(int $companyId, int $sessionId): string {
+    return live_storage_root() . DIRECTORY_SEPARATOR . $companyId . DIRECTORY_SEPARATOR . $sessionId . '.jpg';
 }
+
+/** Same ranking as riskScore() in components/admin/LiveProctoring.tsx — keep the two in step. */
+function live_risk_rank(array $r, bool $online): int {
+    $faceCount = $r['face_count'] !== null ? (int)$r['face_count'] : null;
+    $multi = (bool)$r['multiple_faces'] || ($faceCount ?? 1) >= 2;
+    if (isset($r['risk_score']) && $r['risk_score'] !== null) {
+        $score = (int)$r['risk_score'];
+        if ($multi) $score = max($score, 70);
+        if ((bool)$r['phone']) $score = max($score, 65);
+        if ($faceCount === 0) $score = max($score, 45);
+        return $score;
+    }
+    $score = 0;
+    if ($multi) $score += 100;
+    if ((bool)$r['phone']) $score += 90;
+    if ($faceCount === 0) $score += 70;
+    if ((bool)$r['gaze_away']) $score += 30;
+    if ((bool)$r['mouth_open']) $score += 15;
+    if ((bool)$r['eyes_closed']) $score += 10;
+    if (!$online) $score += 5;
+    return $score;
+}
+
+/** Seconds of the candidate's idle push cadence the page is told to use (LIVE_IDLE_PUSH_MS, 2-30 s). */
+function live_idle_push_ms(): int {
+    $ms = (int)pg_env('LIVE_IDLE_PUSH_MS', '5000');
+    return max(2000, min(30000, $ms > 0 ? $ms : 5000));
+}
+
+$method = $_SERVER['REQUEST_METHOD'];
 
 // Seconds a single WATCH ping keeps a candidate in high-frame-rate mode. The proctor's modal re-pings
 // well within this window; once it stops (modal closed), the student eases back to the idle cadence.
 const LIVE_WATCH_TTL_SEC = 6;
 
-if ($method === 'GET') {
+if ($method === 'GET' && defined('PG_BOOTSTRAP_NO_DB')) {
+    // mode=frame. The frame URL is loaded as an <img> src — browsers never send custom auth headers on
+    // image requests, so require_staff() would always 401. Instead it's protected by an HMAC
+    // signature minted only by mode=wall (which already requires staff auth); a bare companyId +
+    // sessionId is not sufficient (that was a guessable-ID IDOR). No database: PUSH always writes
+    // <storage>/live/<companyId>/<sessionId>.jpg, and STOP deletes it.
     $companyId = require_company_id();
-    $mode = isset($_GET['mode']) ? strtolower(trim((string)$_GET['mode'])) : 'wall';
-
-    if ($mode === 'frame') {
-        // The frame URL is loaded as an <img> src — browsers never send custom auth headers on
-        // image requests, so require_staff() would always 401. Instead it's protected by an HMAC
-        // signature minted only by mode=wall (which already requires staff auth); a bare companyId +
-        // sessionId is no longer sufficient (that was a guessable-ID IDOR).
-        $sessionId = isset($_GET['sessionId']) ? (int)$_GET['sessionId'] : 0;
-        $sig = trim((string)($_GET['sig'] ?? ''));
-        if ($sessionId <= 0 || !$schemaReady || !media_url_signature_valid('live', $companyId, $sessionId, '', $sig)) {
-            http_response_code(404);
-            header('Content-Type: text/plain');
-            echo 'Not found';
-            exit;
-        }
-        $stmt = $pdo->prepare("SELECT frame_path FROM live_proctor_frames
-                               WHERE session_id = ? AND company_id = ? LIMIT 1");
-        $stmt->execute([$sessionId, $companyId]);
-        $row = $stmt->fetch();
-        $stmt->closeCursor();
-        $path = $row['frame_path'] ?? null;
-        if (!$path || !is_file($path)) {
-            http_response_code(404);
-            header('Content-Type: text/plain');
-            echo 'Not found';
-            exit;
-        }
-        header('Content-Type: image/jpeg');
-        // The wall requests each frame version at a unique URL (…&_t=updatedAt), so a given URL's
-        // bytes never change — let the browser cache it briefly instead of refetching every render.
-        header('Cache-Control: private, max-age=60');
-        header('Content-Length: ' . (string)filesize($path));
-        readfile($path);
+    $sessionId = isset($_GET['sessionId']) ? (int)$_GET['sessionId'] : 0;
+    $sig = trim((string)($_GET['sig'] ?? ''));
+    $path = $sessionId > 0 ? live_frame_path($companyId, $sessionId) : '';
+    if ($sessionId <= 0 || !media_url_signature_valid('live', $companyId, $sessionId, '', $sig) || !is_file($path)) {
+        http_response_code(404);
+        header('Content-Type: text/plain');
+        echo 'Not found';
         exit;
     }
+    header('Content-Type: image/jpeg');
+    // The wall requests each frame version at a unique URL (…&_t=updatedAt), so a given URL's
+    // bytes never change — let the browser cache it briefly instead of refetching every render.
+    header('Cache-Control: private, max-age=60');
+    if ((string)pg_env('LIVE_FRAMES_XACCEL', '0') === '1') {
+        // nginx serves the file itself from an `internal` location (see docs in the deploy notes):
+        // the PHP worker is released immediately instead of streaming the JPEG.
+        header('X-Accel-Redirect: /_live_frames/' . $companyId . '/' . $sessionId . '.jpg');
+        exit;
+    }
+    header('Content-Length: ' . (string)filesize($path));
+    readfile($path);
+    exit;
+}
+
+// Registered in api/_schema.php ('live'): the CREATE TABLE / column checks run only while the schema
+// marker is stale; otherwise the table's presence comes from the column snapshot (no query).
+$schemaReady = pg_schema_is_current()
+    ? db_table_exists($pdo, 'live_proctor_frames')
+    : ensure_live_schema_full($pdo);
+
+if ($method === 'GET') {
+    $companyId = require_company_id();
 
     // mode = wall — proctor-only live roster of active candidates.
     require_role(['ADMIN', 'SUPER_ADMIN', 'PROCTOR']);
+    $paged = isset($_GET['paged']) && (string)$_GET['paged'] === '1';
     if (!$schemaReady) {
-        json_response(['live' => [], 'serverTime' => db_now_ms()]);
+        json_response($paged
+            ? ['live' => [], 'total' => 0, 'page' => 1, 'pageSize' => 12, 'counts' => ['total' => 0, 'online' => 0, 'flagged' => 0], 'exams' => [], 'focused' => null, 'serverTime' => db_now_ms()]
+            : ['live' => [], 'serverTime' => db_now_ms()]);
     }
     $scriptDir = rtrim(str_replace('\\', '/', dirname((string)($_SERVER['SCRIPT_NAME'] ?? '/api'))), '/');
     if ($scriptDir === '') $scriptDir = '/api';
 
-    $stmt = $pdo->prepare("SELECT lpf.*,
-                                  TIMESTAMPDIFF(SECOND, lpf.updated_at, NOW()) AS age_sec
-                           FROM live_proctor_frames lpf
-                           WHERE lpf.company_id = ?
-                             AND lpf.updated_at >= DATE_SUB(NOW(), INTERVAL ? SECOND)
-                           ORDER BY lpf.updated_at DESC");
-    $stmt->execute([$companyId, LIVE_WALL_WINDOW_SEC]);
-    $rows = $stmt->fetchAll();
-    $stmt->closeCursor();
-
-    $live = array_map(function ($r) use ($scriptDir, $companyId) {
+    $toItem = static function (array $r) use ($scriptDir, $companyId): array {
         $sid = (int)$r['session_id'];
         $age = (int)($r['age_sec'] ?? 999);
         return [
@@ -193,9 +175,105 @@ if ($method === 'GET') {
             'ageSec' => $age,
             'frameUrl' => "{$scriptDir}/live.php?mode=frame&sessionId={$sid}&companyId={$companyId}&sig=" . urlencode(media_url_signature('live', $companyId, $sid)),
         ];
-    }, $rows);
+    };
 
-    json_response(['live' => $live, 'serverTime' => db_now_ms()]);
+    if (!$paged) {
+        // Legacy shape (pages loaded before the paged wall): every live candidate in one response.
+        $stmt = $pdo->prepare("SELECT lpf.*,
+                                      TIMESTAMPDIFF(SECOND, lpf.updated_at, NOW()) AS age_sec
+                               FROM live_proctor_frames lpf
+                               WHERE lpf.company_id = ?
+                                 AND lpf.updated_at >= DATE_SUB(NOW(), INTERVAL ? SECOND)
+                               ORDER BY lpf.updated_at DESC");
+        $stmt->execute([$companyId, LIVE_WALL_WINDOW_SEC]);
+        $rows = $stmt->fetchAll();
+        $stmt->closeCursor();
+        json_response(['live' => array_map($toItem, $rows), 'serverTime' => db_now_ms()]);
+    }
+
+    // Paged wall (current LiveProctoring.tsx): ONE indexed range read of the roster, then filter / rank /
+    // slice here and return only the visible page of tiles plus the header counts — instead of every
+    // candidate (≈500 bytes each, ×1,000, every poll, per proctor).
+    $pageSize = max(1, min(60, (int)($_GET['pageSize'] ?? 12)));
+    $page = max(1, (int)($_GET['page'] ?? 1));
+    $examFilter = trim((string)($_GET['examId'] ?? ''));
+    if ($examFilter === 'ALL') $examFilter = '';
+    $flaggedOnly = (string)($_GET['flagged'] ?? '') === '1';
+    $term = function_exists('mb_strtolower') ? mb_strtolower(trim((string)($_GET['q'] ?? ''))) : strtolower(trim((string)($_GET['q'] ?? '')));
+    $focusId = isset($_GET['focus']) ? (int)$_GET['focus'] : 0;
+
+    $stmt = $pdo->prepare("SELECT lpf.session_id, lpf.exam_id, lpf.student_id, lpf.face_count, lpf.gaze_away,
+                                  lpf.eyes_closed, lpf.mouth_open, lpf.phone, lpf.multiple_faces,
+                                  lpf.risk_score, lpf.risk_level, lpf.ai_note, lpf.last_violation_type,
+                                  lpf.last_violation_at, lpf.updated_at, lpf.started_at,
+                                  TIMESTAMPDIFF(SECOND, lpf.updated_at, NOW()) AS age_sec
+                             FROM live_proctor_frames lpf
+                            WHERE lpf.company_id = ?
+                              AND lpf.updated_at >= DATE_SUB(NOW(), INTERVAL ? SECOND)");
+    $stmt->execute([$companyId, LIVE_WALL_WINDOW_SEC]);
+    $rows = $stmt->fetchAll();
+    $stmt->closeCursor();
+
+    // Search matches the candidate's name, id and the exam title (as the wall did in the browser).
+    // Looked up only while searching, by primary key (no cross-table join: the live table's collation
+    // may differ from students/exams).
+    $names = [];
+    $titles = [];
+    if ($term !== '' && count($rows) > 0) {
+        $sids = array_values(array_unique(array_map(static fn($r) => (string)$r['student_id'], $rows)));
+        foreach (array_chunk($sids, 500) as $chunk) {
+            $q = $pdo->prepare('SELECT id, full_name FROM students WHERE company_id = ? AND id IN (' . implode(',', array_fill(0, count($chunk), '?')) . ')');
+            $q->execute(array_merge([$companyId], $chunk));
+            foreach ($q->fetchAll() as $n) $names[(string)$n['id']] = (string)$n['full_name'];
+            $q->closeCursor();
+        }
+        $eids = array_values(array_unique(array_map(static fn($r) => (string)$r['exam_id'], $rows)));
+        $q = $pdo->prepare('SELECT id, title FROM exams WHERE id IN (' . implode(',', array_fill(0, count($eids), '?')) . ')');
+        $q->execute($eids);
+        foreach ($q->fetchAll() as $t) $titles[(string)$t['id']] = (string)$t['title'];
+        $q->closeCursor();
+    }
+
+    $counts = ['total' => count($rows), 'online' => 0, 'flagged' => 0];
+    $examIds = [];
+    $matches = [];
+    $focused = null;
+    foreach ($rows as $r) {
+        $online = (int)($r['age_sec'] ?? 999) <= LIVE_ONLINE_WINDOW_SEC;
+        $rank = live_risk_rank($r, $online);
+        if ($online) $counts['online']++;
+        if ($rank >= 30) $counts['flagged']++;
+        $examIds[(string)$r['exam_id']] = true;
+        if ($focusId > 0 && (int)$r['session_id'] === $focusId) {
+            $focused = $toItem($r);
+        }
+        if ($examFilter !== '' && (string)$r['exam_id'] !== $examFilter) continue;
+        if ($flaggedOnly && $rank < 30) continue;
+        if ($term !== '') {
+            $hay = implode(' | ', [$names[(string)$r['student_id']] ?? '', (string)$r['student_id'], $titles[(string)$r['exam_id']] ?? (string)$r['exam_id']]);
+            $hay = function_exists('mb_strtolower') ? mb_strtolower($hay) : strtolower($hay);
+            if (strpos($hay, $term) === false) continue;
+        }
+        $r['_rank'] = $rank;
+        $r['_updated'] = live_datetime_to_ms($r['updated_at'] ?? null) ?? 0;
+        $matches[] = $r;
+    }
+    usort($matches, static fn($a, $b) => ($b['_rank'] <=> $a['_rank']) ?: ($b['_updated'] <=> $a['_updated']));
+    $total = count($matches);
+    $pages = max(1, (int)ceil($total / $pageSize));
+    $page = min($page, $pages);
+    $slice = array_slice($matches, ($page - 1) * $pageSize, $pageSize);
+
+    json_response([
+        'live' => array_map($toItem, $slice),
+        'total' => $total,
+        'page' => $page,
+        'pageSize' => $pageSize,
+        'counts' => $counts,
+        'exams' => array_keys($examIds),
+        'focused' => $focused,
+        'serverTime' => db_now_ms(),
+    ]);
 }
 
 if ($method === 'POST') {
@@ -218,13 +296,20 @@ if ($method === 'POST') {
         // The session must belong to this company AND to the exam/candidate the push claims to be
         // (defence in depth). Session ids are sequential, so checking the company alone let any
         // client overwrite another candidate's live tile (frame + status) by guessing a neighbour id.
-        $chk = $pdo->prepare("SELECT id FROM exam_sessions WHERE id = ? AND company_id = ? AND exam_id = ? AND student_id = ? LIMIT 1");
+        // The same read tells the student whether a proctor is actively watching right now (the upsert
+        // below never touches watched_until, so reading it first gives the same answer as after).
+        $chk = $pdo->prepare("SELECT es.id,
+                                     (lpf.watched_until IS NOT NULL AND lpf.watched_until > NOW()) AS watched
+                                FROM exam_sessions es
+                                LEFT JOIN live_proctor_frames lpf ON lpf.session_id = es.id AND lpf.company_id = es.company_id
+                               WHERE es.id = ? AND es.company_id = ? AND es.exam_id = ? AND es.student_id = ? LIMIT 1");
         $chk->execute([$sessionId, $companyId, $examId, $studentId]);
-        if (!$chk->fetch()) {
-            $chk->closeCursor();
+        $sessionRow = $chk->fetch();
+        $chk->closeCursor();
+        if (!$sessionRow) {
             json_response(['ok' => false, 'error' => 'SESSION_NOT_FOUND'], 404);
         }
-        $chk->closeCursor();
+        $watched = (bool)$sessionRow['watched'];
 
         $status = is_array($payload['status'] ?? null) ? $payload['status'] : [];
         $faceCount = isset($status['faceCount']) && is_numeric($status['faceCount']) ? (int)$status['faceCount'] : null;
@@ -243,21 +328,20 @@ if ($method === 'POST') {
             ? substr((string)$payload['lastViolationType'], 0, 32) : null;
 
         $bytes = live_decode_jpeg($payload['image'] ?? null);
-        $root = live_storage_root();
-        $dir = $root . DIRECTORY_SEPARATOR . $companyId;
-        live_ensure_dir($dir);
-        $path = $dir . DIRECTORY_SEPARATOR . $sessionId . '.jpg';
+        $path = live_frame_path((int)$companyId, $sessionId);
+        live_ensure_dir(dirname($path));
         $size = 0;
         if ($bytes !== null) {
-            $written = file_put_contents($path, $bytes, LOCK_EX);
-            if ($written !== false) $size = (int)$written;
-        }
-        // If no new image this push but a prior frame exists, keep the old path.
-        if ($size === 0 && !is_file($path)) {
-            // No image at all yet — still record status, point frame_path at (missing) path.
+            // Write-then-rename so a concurrent mode=frame read never sees a half-written JPEG.
+            $tmp = $path . '.' . getmypid() . '.tmp';
+            $written = file_put_contents($tmp, $bytes, LOCK_EX);
+            if ($written !== false && @rename($tmp, $path)) {
+                $size = (int)$written;
+            } else {
+                @unlink($tmp);
+            }
         }
 
-        $lastViolClause = $lastViolationType !== null ? 'NOW()' : 'last_violation_at';
         $sql = "INSERT INTO live_proctor_frames
                   (session_id, company_id, exam_id, student_id, face_count, gaze_away, eyes_closed,
                    mouth_open, phone, multiple_faces, risk_score, risk_level, ai_note,
@@ -287,16 +371,9 @@ if ($method === 'POST') {
             $lastViolationType, $path, $size,
         ]);
 
-        // Tell the student whether a proctor is actively watching right now. The upsert above never
-        // touches watched_until, so a WATCH ping set moments ago survives here. When true the client
-        // ramps its push rate up (see the adaptive loop in ExamTake) for near-real-time video.
-        $wq = $pdo->prepare("SELECT (watched_until IS NOT NULL AND watched_until > NOW()) AS watched
-                             FROM live_proctor_frames WHERE session_id = ? AND company_id = ? LIMIT 1");
-        $wq->execute([$sessionId, $companyId]);
-        $watched = (bool)$wq->fetchColumn();
-        $wq->closeCursor();
-
-        json_response(['ok' => true, 'watched' => $watched]);
+        // watched: a proctor is watching — the page ramps its push rate up (adaptive loop in ExamTake).
+        // idleMs: the cadence the page should use otherwise (older pages ignore it and keep theirs).
+        json_response(['ok' => true, 'watched' => $watched, 'idleMs' => live_idle_push_ms()]);
     }
 
     if ($action === 'WATCH') {
@@ -332,6 +409,8 @@ if ($method === 'POST') {
                 require_candidate_or_staff((string)$ownRow['exam_id'], (string)$ownRow['student_id'], (int)$companyId);
                 $del = $pdo->prepare("DELETE FROM live_proctor_frames WHERE session_id = ? AND company_id = ?");
                 $del->execute([$sessionId, $companyId]);
+                // mode=frame serves straight from disk now, so the file goes too.
+                @unlink(live_frame_path((int)$companyId, $sessionId));
             }
         }
         json_response(['ok' => true]);

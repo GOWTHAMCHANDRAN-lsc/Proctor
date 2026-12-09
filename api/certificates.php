@@ -15,42 +15,11 @@ require_once __DIR__ . '/notify.php';
  * change instead of a redesign.
  */
 
-function ensure_certificates_schema(PDO $pdo): void {
-    $pdo->exec("CREATE TABLE IF NOT EXISTS certificate_issuances (
-        id                      BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-        company_id              INT NOT NULL,
-        session_id              BIGINT UNSIGNED NOT NULL,
-        student_id              VARCHAR(64) NOT NULL,
-        exam_id                 VARCHAR(64) NOT NULL,
-        verification_id         VARCHAR(64) NOT NULL,
-        external_certificate_id VARCHAR(128) NULL,
-        verification_url        VARCHAR(512) NULL,
-        status                  ENUM('PENDING','ISSUED','FAILED','DEAD') NOT NULL DEFAULT 'PENDING',
-        attempts                INT NOT NULL DEFAULT 0,
-        error                   TEXT NULL,
-        issued_at               TIMESTAMP NULL DEFAULT NULL,
-        last_emailed_at         TIMESTAMP NULL DEFAULT NULL,
-        email_count             INT NOT NULL DEFAULT 0,
-        created_at              TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        UNIQUE KEY uq_certificate_issuances_session (session_id),
-        UNIQUE KEY uq_certificate_issuances_verification (verification_id),
-        INDEX idx_certificate_issuances_company (company_id),
-        INDEX idx_certificate_issuances_status (status)
-    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
-
-    // Migrate deployments created before 'DEAD' was added to the status enum.
-    try {
-        $col = $pdo->query("SHOW COLUMNS FROM certificate_issuances LIKE 'status'")->fetch();
-        $type = is_array($col) ? (string)($col['Type'] ?? '') : '';
-        if ($type !== '' && stripos($type, 'DEAD') === false) {
-            $pdo->exec("ALTER TABLE certificate_issuances MODIFY status ENUM('PENDING','ISSUED','FAILED','DEAD') NOT NULL DEFAULT 'PENDING'");
-        }
-    } catch (Throwable $e) {
-        // Best-effort schema migration; normal query errors still surface elsewhere.
-    }
+// ensure_certificates_schema() lives in api/_schema.php (registered step 'certificates'). sessions.php
+// includes this file on every autosave, so the check runs only while the schema marker is stale.
+if (!pg_schema_is_current()) {
+    ensure_certificates_schema($pdo);
 }
-
-ensure_certificates_schema($pdo);
 
 // ---------------------------------------------------------------------------
 // The external call. STUB — replace this function's body once the certificate system's real

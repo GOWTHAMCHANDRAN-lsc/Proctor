@@ -2,13 +2,15 @@ import React, { useState, useEffect, useRef, useMemo } from 'react';
 import { Exam, QuestionType, ViolationLog, Student, Question, DeviceType } from '../../types';
 import { Clock, Wifi, Mic, MicOff, AlertTriangle, ShieldAlert, ChevronLeft, ChevronRight, CheckCircle2, Monitor, Disc, X, Tablet, Smartphone } from 'lucide-react';
 import { apiGet, apiPost, apiPostForm } from '../../services/api';
-import { checkAiService, analyzeFrame, enrollFaceAI, enrollFaceFramesAI, verifyFaceAI, captureFrameBase64 } from '../../services/aiProctor';
+import { checkAiService, enrollFaceAI, enrollFaceFramesAI, verifyFaceAI, captureFrameBase64, type AnalyzeResult } from '../../services/aiProctor';
+import { ProctorEngine } from '../../services/proctorEngine';
 import { startVoiceVad, type VoiceVadHandle } from '../../services/voiceVad';
 import { PermissionGuide } from './PermissionGuide';
 import { ExamIntroWalkthrough } from './ExamIntroWalkthrough';
 import { countWords, truncateToWords } from '../../services/wordCount';
 import { resolveExamTimezone, formatScheduleLabel } from '../../services/timezone';
-import { grabEvidenceFrames, composeEvidence, releaseEvidenceFrames, type EvidenceFrames, type EvidenceFocus } from '../../services/evidenceCapture';
+import { grabEvidenceFrames, composeEvidence, releaseEvidenceFrames, TIMELINE_SNAPSHOT_OPTIONS, type EvidenceFrames, type EvidenceFocus } from '../../services/evidenceCapture';
+import { EvidenceClipRecorder, type ClipUpload } from '../../services/evidenceClipRecorder';
 import { violationDisplayLabel } from '../../services/violationLabels';
 
 type ViolationCategory = 'camera' | 'microphone' | 'fullscreen' | 'copyPaste' | 'tabSwitch' | 'environment';
@@ -55,6 +57,43 @@ const SCREEN_FOCUS_TYPES = new Set<ViolationLog['type']>(['TAB_SWITCH', 'FULLSCR
 
 /** A continuing incident re-attaches a fresh evidence image at most this often. */
 const EVIDENCE_REFRESH_MS = 60000;
+
+// ── Recording (exam recording mode, decided by the server at recordings.php INIT) ────────────────
+// FULL: ONE continuous combined (screen + camera picture-in-picture) recording, uploaded in 10 s
+//   chunks (camera only on devices without screen capture). The separate camera-only and
+//   screen-only uploads are gone — the combined stream already holds both.
+// CLIPS: the same combined stream recorded in 15 s self-contained segments kept in memory; only the
+//   segments around an incident are uploaded (services/evidenceClipRecorder.ts), plus a small
+//   camera + screen snapshot every 60 s.
+const RECORDING_MAX_WIDTH = 1280;
+const RECORDING_MAX_HEIGHT = 720;
+const RECORDING_FPS = 10;
+const RECORDING_VIDEO_BPS = 450_000;
+const RECORDING_AUDIO_BPS = 32_000;
+const FULL_RECORDING_TIMESLICE_MS = 10_000;
+const CLIP_SEGMENT_MS = 15_000;
+const CLIP_MIN_GAP_MS = 60_000;
+const TIMELINE_SNAPSHOT_MS = 60_000;
+const TIMELINE_FIRST_SNAPSHOT_MS = 10_000;
+// Clip parts are uploaded one per request, in slices well under PHP's 2 MB upload_max_filesize.
+const CLIP_SLICE_BYTES = 1_500_000;
+// Camera picture-in-picture in the combined frame. scripts/ai_recheck.py crops the same box (keep in sync).
+const PIP_WIDTH_RATIO = 0.25;
+const PIP_ASPECT = 0.7;
+
+const dataUrlToBlob = (dataUrl: string): Blob | null => {
+  const comma = dataUrl.indexOf(',');
+  if (comma < 0) return null;
+  const mime = /^data:([^;,]+)/.exec(dataUrl)?.[1] || 'image/jpeg';
+  try {
+    const bin = atob(dataUrl.slice(comma + 1));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new Blob([bytes], { type: mime });
+  } catch {
+    return null;
+  }
+};
 
 /**
  * The limit actually enforced: the candidate always sees at least one warning (with the remaining
@@ -698,6 +737,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const fullscreenExitConfirmTimeoutRef = useRef<number | null>(null);
   const aiServiceAvailableRef = useRef<boolean | null>(null);
   const aiEnrolledDescriptorRef = useRef<number[] | null>(null);
+  // Where camera readings are computed: in this browser (MediaPipe, normal) or on the server
+  // (fallback). Created once camera permission is granted; see services/proctorEngine.ts.
+  const proctorEngineRef = useRef<ProctorEngine | null>(null);
   // Background SFace auto-enrollment guard (so we attempt it once, then on a cooldown if it fails).
   // `samples` accumulates several good frames so the enrolled template is an AVERAGE — a single
   // frame makes a brittle template that later flags the same person as an identity change.
@@ -881,6 +923,10 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   // and the possibly-hidden preview) — the reliable source for detection and live snapshots.
   const detectionVideoRef = useRef<HTMLVideoElement | null>(null);
   const recorderRefs = useRef<Partial<Record<'camera' | 'screen' | 'combined', MediaRecorder>>>({});
+  // Evidence-clip mode (see RECORDING_* above): the segment recorder and the timeline snapshot timer.
+  const captureModeRef = useRef<'FULL' | 'CLIPS' | null>(null);
+  const clipRecorderRef = useRef<EvidenceClipRecorder | null>(null);
+  const timelineTimerRef = useRef<{ first: ReturnType<typeof setTimeout> | null; every: ReturnType<typeof setInterval> | null }>({ first: null, every: null });
   const uploadSeqRef = useRef<Record<'camera' | 'screen' | 'combined', number>>({
     camera: 0,
     screen: 0,
@@ -1268,9 +1314,10 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       try {
         await apiPostForm('recordings.php', form);
         return;
-      } catch (e) {
-        if (attempt === MAX_ATTEMPTS) {
-          console.error(`Failed to upload ${streamType} recording chunk after ${MAX_ATTEMPTS} attempts:`, e);
+      } catch (e: any) {
+        // 413 = over the server's PHP upload limits: final, retrying cannot help.
+        if (attempt === MAX_ATTEMPTS || Number(e?.status) === 413) {
+          console.error(`Failed to upload ${streamType} recording chunk after ${attempt} attempt(s):`, e);
           return;
         }
         // Linear backoff (0.8s, 1.6s, 2.4s) — long enough to ride out a brief drop, short enough
@@ -1283,7 +1330,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   const createRecorder = (
     streamType: 'camera' | 'screen' | 'combined',
     stream: MediaStream,
-    config: { videoBitsPerSecond: number; audioBitsPerSecond?: number }
+    config: { videoBitsPerSecond: number; audioBitsPerSecond?: number; timesliceMs?: number }
   ) => {
     if (stream.getTracks().length === 0) return null;
     const mimeType = pickMimeType();
@@ -1309,9 +1356,108 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     recorder.onerror = (e) => {
       console.error(`${streamType} recorder error`, e);
     };
-    recorder.start(3000);
+    recorder.start(config.timesliceMs ?? 3000);
     recorderRefs.current[streamType] = recorder;
     return recorder;
+  };
+
+  // Evidence clip upload (CLIPS mode). One request per SLICE of one part: the live PHP accepts at
+  // most 2 MB per file / 8 MB per request, so parts (≈0.9 MB per 15 s at 482 kbps) go one at a time
+  // and any part that came out bigger is cut into ≤ CLIP_SLICE_BYTES byte ranges the server appends
+  // in order (the part file is rebuilt byte-exact, so it stays playable). Every slice carries its
+  // offset, so a retry of a slice the server already has is simply acknowledged. Network errors /
+  // 5xx are retried; a refusal (4xx: too large, clip limit, not a clip session; 507 low disk) ends
+  // that clip — the incident's evidence image is stored regardless.
+  const uploadEvidenceClip = async (clip: ClipUpload) => {
+    const recordingId = recordingSessionIdRef.current;
+    if (!recordingId || clip.parts.length === 0) return;
+    const ext = clip.mimeType.includes('mp4') ? 'mp4' : 'webm';
+    const clipKey = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+    const incidentIds = JSON.stringify(clip.incidents.map(i => i.incidentId));
+    const counts = clip.incidents.some(i => i.countsTowardLimit) ? '1' : '0';
+    for (let partIndex = 0; partIndex < clip.parts.length; partIndex++) {
+      const part = clip.parts[partIndex];
+      const partSize = part.blob.size;
+      let offset = 0;
+      let failures = 0;
+      while (offset < partSize) {
+        const slice = part.blob.slice(offset, Math.min(partSize, offset + CLIP_SLICE_BYTES), part.blob.type);
+        const form = new FormData();
+        form.append('action', 'CLIP');
+        form.append('recordingId', String(recordingId));
+        form.append('clipKey', clipKey);
+        form.append('partIndex', String(partIndex));
+        form.append('partSize', String(partSize));
+        form.append('offset', String(offset));
+        form.append('partStartedAt', String(part.startedAt));
+        form.append('partEndedAt', String(part.endedAt));
+        form.append('incidentId', clip.primary.incidentId);
+        form.append('incidentIds', incidentIds);
+        form.append('violationType', clip.primary.type);
+        form.append('countsTowardLimit', counts);
+        form.append('eventAt', String(clip.primary.at));
+        form.append('startedAt', String(clip.startedAt));
+        form.append('endedAt', String(clip.endedAt));
+        form.append('mimeType', clip.mimeType);
+        form.append('chunk', slice, `part${partIndex}.${ext}`);
+        try {
+          const res = await apiPostForm<{ received?: number }>('recordings.php', form);
+          const received = Number(res?.received);
+          offset = Number.isFinite(received) && received > offset ? received : offset + slice.size;
+          failures = 0;
+        } catch (e: any) {
+          const status = Number(e?.status) || 0;
+          if (status === 409) {
+            // The server holds a different number of bytes of this part (a lost response): resume there.
+            const expected = Number((() => { try { return JSON.parse(String(e?.message || '{}'))?.expectedOffset; } catch { return NaN; } })());
+            if (Number.isFinite(expected) && expected >= 0 && expected <= partSize && ++failures < 3) {
+              offset = expected;
+              continue;
+            }
+          }
+          if ((status >= 400 && status < 500) || status === 507 || ++failures >= 3) {
+            console.error('Evidence clip was not stored:', e);
+            return;
+          }
+          await new Promise(resolve => window.setTimeout(resolve, failures * 2000));
+        }
+      }
+    }
+  };
+
+  // Timeline snapshot (CLIPS mode): a small camera + screen JPEG every minute, so the admin sees the
+  // whole attempt at a glance even where no incident produced a clip.
+  const uploadTimelineSnapshot = async () => {
+    const recordingId = recordingSessionIdRef.current;
+    if (!recordingId || captureModeRef.current !== 'CLIPS') return;
+    const at = Date.now();
+    const frames = await settleWithin(grabEvidenceNow(), 2500);
+    if (!frames) return;
+    const image = composeEvidence(frames, 'camera', {
+      title: 'Timeline snapshot',
+      detail: 'routine, every minute',
+      at,
+      candidate: `${student.fullName || student.id} (${student.registrationId || student.id})`,
+    }, TIMELINE_SNAPSHOT_OPTIONS);
+    const blob = image ? dataUrlToBlob(image) : null;
+    if (!blob || recordingSessionIdRef.current !== recordingId) return;
+    const form = new FormData();
+    form.append('action', 'SNAPSHOT');
+    form.append('recordingId', String(recordingId));
+    form.append('capturedAt', String(at));
+    form.append('image', blob, `snapshot_${at}.jpg`);
+    try {
+      await apiPostForm('recordings.php', form);
+    } catch (e) {
+      console.warn('Timeline snapshot was not stored:', e);
+    }
+  };
+
+  const stopTimelineSnapshots = () => {
+    const t = timelineTimerRef.current;
+    if (t.first) clearTimeout(t.first);
+    if (t.every) clearInterval(t.every);
+    timelineTimerRef.current = { first: null, every: null };
   };
 
   const finalizeRecording = async (status: 'COMPLETED' | 'FAILED') => {
@@ -1335,6 +1481,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   };
 
   const stopRecordingPipeline = async (status: 'COMPLETED' | 'FAILED') => {
+    stopTimelineSnapshots();
+    // Closes the running segment and sends any clip still collecting (e.g. the incident that ended
+    // the exam) with the footage it has; awaited with the chunk uploads below.
+    const clipsDone = clipRecorderRef.current ? clipRecorderRef.current.stop() : Promise.resolve();
+    clipRecorderRef.current = null;
     const recs = Object.values(recorderRefs.current).filter(Boolean) as MediaRecorder[];
     recs.forEach(rec => {
       if (rec.state !== 'inactive') {
@@ -1356,10 +1507,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     stopCompositor();
     // Flush any queued chunk uploads (including the final one that stop() just emitted) so the file is
     // fully written before we mark the recording COMPLETE and stamp its size/duration.
-    await Promise.allSettled(Object.values(uploadChainRef.current));
+    await Promise.allSettled([...Object.values(uploadChainRef.current), clipsDone]);
     await finalizeRecording(status);
     recordingStartedRef.current = false;
     recordingSessionIdRef.current = null;
+    captureModeRef.current = null;
   };
 
   const shutdownExamCapture = async (status: 'COMPLETED' | 'FAILED') => {
@@ -1656,8 +1808,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     uploadSeqRef.current = { camera: 0, screen: 0, combined: 0 };
     uploadChainRef.current = { camera: Promise.resolve(), screen: Promise.resolve(), combined: Promise.resolve() };
 
+    let captureMode: 'FULL' | 'CLIPS' = 'FULL';
     try {
-      const init = await apiPost<{ ok: boolean; recordingId?: number }>('recordings.php', {
+      const init = await apiPost<{ ok: boolean; recordingId?: number; captureMode?: string }>('recordings.php', {
         action: 'INIT',
         examId: exam.id,
         studentId: student.id,
@@ -1668,6 +1821,10 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         return;
       }
       recordingSessionIdRef.current = init.recordingId;
+      // The server decides (exam setting; FULL falls back to CLIPS when its disk is low). A server
+      // without the capture-mode field is an older API: it expects a full recording.
+      captureMode = init.captureMode === 'CLIPS' ? 'CLIPS' : 'FULL';
+      captureModeRef.current = captureMode;
     } catch (e) {
       console.error('Failed to initialize recording session:', e);
       recordingStartedRef.current = false;
@@ -1675,12 +1832,41 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     }
 
     const cameraSource = streamRef.current;
-    createRecorder('camera', cameraSource, { videoBitsPerSecond: 650000, audioBitsPerSecond: 32000 });
 
-    // Mobile / iOS: screen capture is unavailable. The camera recorder above already
-    // captures the candidate's video + microphone, which is enough for proctoring, so we
-    // stop here rather than blocking the exam on an impossible screen-share.
+    // Starts whichever recorder the capture mode needs on the given source stream.
+    const startCapture = (source: MediaStream, streamType: 'camera' | 'combined') => {
+      if (captureMode === 'FULL') {
+        createRecorder(streamType, source, {
+          videoBitsPerSecond: RECORDING_VIDEO_BPS,
+          audioBitsPerSecond: RECORDING_AUDIO_BPS,
+          timesliceMs: FULL_RECORDING_TIMESLICE_MS,
+        });
+        return;
+      }
+      const clips = new EvidenceClipRecorder(source, {
+        mimeType: pickMimeType() || undefined,
+        videoBitsPerSecond: RECORDING_VIDEO_BPS,
+        audioBitsPerSecond: RECORDING_AUDIO_BPS,
+        segmentMs: CLIP_SEGMENT_MS,
+        minGapMs: CLIP_MIN_GAP_MS,
+        onClip: uploadEvidenceClip,
+      });
+      if (clips.start()) {
+        clipRecorderRef.current = clips;
+      } else {
+        console.warn('Evidence clips are not supported in this browser; timeline snapshots only.');
+      }
+      stopTimelineSnapshots();
+      timelineTimerRef.current = {
+        first: setTimeout(() => { void uploadTimelineSnapshot(); }, TIMELINE_FIRST_SNAPSHOT_MS),
+        every: setInterval(() => { void uploadTimelineSnapshot(); }, TIMELINE_SNAPSHOT_MS),
+      };
+    };
+
+    // Mobile / iOS: screen capture is unavailable. The camera (video + microphone) is the recording
+    // source, which is enough for proctoring — never block the exam on an impossible screen-share.
     if (!screenRecordingEnabled) {
+      startCapture(cameraSource, 'camera');
       return;
     }
 
@@ -1693,7 +1879,6 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       setStreamLost(true);
       return;
     }
-    createRecorder('screen', screenStream, { videoBitsPerSecond: 900000 });
 
     // Attach compositor video elements to the DOM (display:none) so all browsers decode them.
     // Detached elements work in Chrome but may silently fail in Firefox/Safari.
@@ -1716,11 +1901,13 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     await baseVideo.play().catch(() => {});
     await camVideo.play().catch(() => {});
 
+    // Fit the shared screen inside 1280 x 720 (never upscaled), even dimensions for the encoder.
     const screenTrackSettings = screenStream.getVideoTracks()[0]?.getSettings?.();
-    const sourceWidth = Number(screenTrackSettings?.width) || 1280;
-    const sourceHeight = Number(screenTrackSettings?.height) || 720;
-    const targetWidth = Math.min(1600, Math.max(960, sourceWidth));
-    const targetHeight = Math.round(targetWidth * (sourceHeight / Math.max(1, sourceWidth)));
+    const sourceWidth = Number(screenTrackSettings?.width) || RECORDING_MAX_WIDTH;
+    const sourceHeight = Number(screenTrackSettings?.height) || RECORDING_MAX_HEIGHT;
+    const fit = Math.min(1, RECORDING_MAX_WIDTH / Math.max(1, sourceWidth), RECORDING_MAX_HEIGHT / Math.max(1, sourceHeight));
+    const targetWidth = Math.max(320, Math.round((sourceWidth * fit) / 2) * 2);
+    const targetHeight = Math.max(180, Math.round((sourceHeight * fit) / 2) * 2);
 
     const canvas = document.createElement('canvas');
     canvas.width = targetWidth;
@@ -1730,15 +1917,15 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     if (ctx) {
       ctx.imageSmoothingEnabled = true;
       ctx.imageSmoothingQuality = 'high';
-      const TARGET_FRAME_MS = 1000 / 15; // 15 fps
+      const TARGET_FRAME_MS = 1000 / RECORDING_FPS;
       const draw = () => {
         ctx.fillStyle = '#0f172a';
         ctx.fillRect(0, 0, canvas.width, canvas.height);
         try {
           if (baseVideo.readyState >= 2) ctx.drawImage(baseVideo, 0, 0, canvas.width, canvas.height);
         } catch { /* ignore decode errors */ }
-        const w = Math.round(canvas.width * 0.2);
-        const h = Math.round(w * 0.7);
+        const w = Math.round(canvas.width * PIP_WIDTH_RATIO);
+        const h = Math.round(w * PIP_ASPECT);
         const pad = Math.max(16, Math.round(canvas.width * 0.018));
         const x = canvas.width - w - pad;
         const y = canvas.height - h - pad;
@@ -1753,20 +1940,19 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       compositorIntervalRef.current = setInterval(draw, TARGET_FRAME_MS);
     }
 
-    const combined = canvas.captureStream(15);
+    const combined = canvas.captureStream(RECORDING_FPS);
     const micTrack = cameraSource.getAudioTracks()[0];
     if (micTrack) {
       combined.addTrack(micTrack);
     }
     combinedStreamRef.current = combined;
     setTrackContentHint(combined.getVideoTracks()[0], 'detail');
-    createRecorder('combined', combined, { videoBitsPerSecond: 1200000, audioBitsPerSecond: 32000 });
+    startCapture(combined, 'combined');
   };
 
   // "Share entire screen again" after sharing stopped mid-exam. The combined (screen + camera)
-  // recording keeps one continuous file: its compositor simply switches to the new screen stream.
-  // (The separate screen-only file ends where sharing stopped — a second recorder appended to the
-  // same WebM would make it unplayable.)
+  // recording — full recording or evidence-clip segments — keeps running: its compositor simply
+  // switches to the new screen stream.
   const handleReshareScreen = async () => {
     if (reshareBusy) return;
     setReshareBusy(true);
@@ -2344,18 +2530,24 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     if (permissionStatus !== 'granted' || !cameraCaptureRequired) return;
     let cancelled = false;
 
-    // Python AI (MediaPipe) is the ONLY detection engine — no browser-side fallback models.
-    // Arm the proctoring loop once the service health check resolves.
+    // Camera analysis runs in the browser (MediaPipe, lazily loaded from /mediapipe/ now that the
+    // camera is granted); the server AI is still needed for identity (SFace), enrollment, and as
+    // the fallback engine when this device can't run the models. Arm the loop right away — the
+    // engine yields no readings until it has one.
+    const engine = new ProctorEngine(msg => console.info(msg));
+    proctorEngineRef.current = engine;
+    void engine.init();
+
     const setup = async () => {
       const available = await checkAiService();
       if (cancelled) return;
       aiServiceAvailableRef.current = available;
       console.info(`Proctor AI service: ${available ? 'online' : 'offline'}`);
       if (!available) {
-        console.warn('Proctor AI service offline — proctoring cannot arm. Detection is server-side only.');
+        console.warn('Proctor AI service offline — identity checks and server fallback paused until it returns.');
       }
-      setFaceMlReady(true); // arm the loop; the tick no-ops while the AI service is offline
-      console.info('Proctoring detection ready (Python AI only).');
+      setFaceMlReady(true);
+      console.info('Proctoring detection armed.');
     };
 
     setup();
@@ -2372,14 +2564,20 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       console.info('Proctor AI service back online — proctoring resumed.');
     }, 20000);
 
-    return () => { cancelled = true; window.clearInterval(retryTimer); };
+    return () => {
+      cancelled = true;
+      window.clearInterval(retryTimer);
+      engine.dispose();
+      if (proctorEngineRef.current === engine) proctorEngineRef.current = null;
+    };
   }, [permissionStatus, cameraCaptureRequired]);
 
   // 1c. Main proctoring detection loop — runs like a human proctor watching the student.
   //
-  // Detection engine: Python AI (MediaPipe Tasks) ONLY — no browser-side fallback.
-  //   /analyze returns faceCount, lookingAway (head-pose gaze), headYaw, phoneDetected,
-  //   anomalyObjects[] (book/laptop/tv), and identityMatch in a single server-side call.
+  // Detection engine: services/proctorEngine.ts — MediaPipe in the browser (a port of python_ai
+  //   /analyze, same result shape), identity via the server every 60 s, and server /analyze as
+  //   the fallback. Each reading gives faceCount, lookingAway (head-pose gaze), headYaw,
+  //   phoneDetected, anomalyObjects[] (book/laptop/tv), identityMatch, and which engine made it.
   //
   // Violation logic: timer-based grace periods, not frame counters.
   //   A proctor watching a video doesn't flag a 0.5-second glance — they flag sustained behaviour.
@@ -2400,15 +2598,19 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         let gazeAway  = false;
         let headYaw   = 0;
         let headPitch = 0;
-        let aiResult: Awaited<ReturnType<typeof analyzeFrame>> = null;
+        let aiResult: AnalyzeResult | null = null;
 
-        // ── Python AI (MediaPipe) — the sole detection engine. Server-side, reliable across
-        // all browsers/devices. Drives face count, head-pose gaze, phone, study-material/
-        // second-device, and identity in one call.
-        if (aiServiceAvailableRef.current !== false) {
+        // ── One reading from the engine (browser MediaPipe, or the server in fallback). Drives
+        // face count, head-pose gaze, phone, study-material/second-device, and identity.
+        const engine = proctorEngineRef.current;
+        if (engine) {
           const aiSessionKey = sessionId ? `${exam.id}-${student.id}-${sessionId}` : `${exam.id}-${student.id}`;
           try {
-            const result = await analyzeFrame(videoEl, aiEnrolledDescriptorRef.current, aiSessionKey);
+            const result = await engine.analyze(videoEl, {
+              sessionKey: aiSessionKey,
+              enrollDescriptor: aiEnrolledDescriptorRef.current,
+              serverAvailable: aiServiceAvailableRef.current !== false,
+            });
             if (result) {
               aiResult = result;
               faceCount = result.faceCount;
@@ -2437,11 +2639,16 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       if (faceCount === null || !aiResult) return;
       // The reading describes the frame as of now (the AI round-trip can take seconds).
       now = Date.now();
+      // Which engine produced this reading — recorded on every camera violation for proctors.
+      // Identity verdicts always come from the server (SFace).
+      const aiEngine = aiResult.engine ?? 'server';
 
       // A gap in readings (AI slow or offline, tab throttled, network blip) means nobody watched the
       // candidate in between: no "continuous" condition may span it. BEFORE: the timers kept running
       // across the gap, so one 0-face frame after a 10 s AI outage fired NO_FACE immediately.
-      if (lastAiReadingAtRef.current && now - lastAiReadingAtRef.current > AI_READING_GAP_RESET_MS) {
+      // (Server fallback reads every 5 s by design, so there the gap is measured beyond that cadence.)
+      const gapResetMs = AI_READING_GAP_RESET_MS + (proctorEngineRef.current?.gapResetExtraMs() ?? 0);
+      if (lastAiReadingAtRef.current && now - lastAiReadingAtRef.current > gapResetMs) {
         faceAbsenceStartRef.current = null;
         gazeAwayStartRef.current = null;
         gazeAwayReadingsRef.current = 0;
@@ -2465,14 +2672,14 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         if (hits.length >= PHONE_CONFIRM_HITS && now - hits[0] >= PHONE_CONFIRM_SPAN_MS) {
           triggerProctorFeedback('PHONE_DETECTED', 'A mobile phone was seen in the camera frame for several seconds. Please put it away.', {
             confidence: 0.9,
-            metadata: { severity: 'high', readings: hits.length, overMs: now - hits[0] },
+            metadata: { severity: 'high', readings: hits.length, overMs: now - hits[0], aiEngine },
           });
         } else if (hits.length === 1) {
           triggerProctorFeedback('PHONE_DETECTED', 'A phone-like object appeared briefly in the camera frame (not confirmed).', {
             reviewOnly: 'unconfirmed',
             silent: true,
             confidence: 0.6,
-            metadata: { severity: 'medium', event: 'phone_unconfirmed' },
+            metadata: { severity: 'medium', event: 'phone_unconfirmed', aiEngine },
           });
         }
       }
@@ -2482,7 +2689,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         const labels = Array.from(new Set(aiResult.anomalyObjects.map(o => o.label))).join(', ');
         triggerProctorFeedback('ANOMALY_OBJECT', `Unauthorized item detected in frame: ${labels}. Please remove it.`, {
           confidence: Math.max(...aiResult.anomalyObjects.map(o => Number(o.score) || 0.6)),
-          metadata: { severity: 'medium', objects: aiResult.anomalyObjects },
+          metadata: { severity: 'medium', objects: aiResult.anomalyObjects, aiEngine },
         });
       }
       // Identity. BEFORE: one mismatching reading → counted. NOW: ≥ IDENTITY_CONFIRM_HITS mismatching
@@ -2495,7 +2702,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         if (hits.length >= IDENTITY_CONFIRM_HITS) {
           triggerProctorFeedback('IDENTITY_CHANGE', 'The person on camera did not match the enrolled candidate across several readings.', {
             confidence: 0.85,
-            metadata: { severity: 'high', readings: hits.length },
+            metadata: { severity: 'high', readings: hits.length, aiEngine: 'server' },
           });
         }
       }
@@ -2507,7 +2714,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           if (v?.type === 'SUSPICIOUS_BEHAVIOR' && v.description) {
             triggerProctorFeedback('SUSPICIOUS_BEHAVIOR', v.description, {
               confidence: Number(v.confidence) || 0.8,
-              metadata: (v.metadata as Record<string, any>) || { severity: 'medium' },
+              metadata: { ...((v.metadata as Record<string, any>) || { severity: 'medium' }), aiEngine },
             });
           }
         }
@@ -2574,7 +2781,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
               ? 'The camera picture is blank or covered. Please check your camera.'
               : 'The camera stopped sending a picture. Please check your camera.', {
               reviewOnly: 'device',
-              metadata: { event: 'camera_feed_blank', feed: feedProblem },
+              metadata: { event: 'camera_feed_blank', feed: feedProblem, aiEngine },
             });
             blankFeedStartRef.current = now;
           }
@@ -2583,7 +2790,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           noteConditionActive('NO_FACE', now);
           if (!faceAbsenceStartRef.current) faceAbsenceStartRef.current = now;
           if ((now - faceAbsenceStartRef.current) >= FACE_ABSENT_GRACE_MS) {
-            triggerProctorFeedback('NO_FACE', 'No face detected for over 10 seconds. Please stay in front of the camera.', { confidence: 0.90 });
+            triggerProctorFeedback('NO_FACE', 'No face detected for over 10 seconds. Please stay in front of the camera.', { confidence: 0.90, metadata: { aiEngine } });
             faceAbsenceStartRef.current = now; // reset; cooldown prevents immediate re-fire
           }
         }
@@ -2600,7 +2807,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
         }
         multiFaceReadingsRef.current += 1;
         if ((now - multiFaceStartRef.current) >= MULTI_FACE_GRACE_MS && multiFaceReadingsRef.current >= MULTI_FACE_MIN_READINGS) {
-          triggerProctorFeedback('MULTIPLE_FACES', 'Another person was seen in the camera frame.', { confidence: 0.92, metadata: { faceCount, readings: multiFaceReadingsRef.current } });
+          triggerProctorFeedback('MULTIPLE_FACES', 'Another person was seen in the camera frame.', { confidence: 0.92, metadata: { faceCount, readings: multiFaceReadingsRef.current, aiEngine } });
           multiFaceStartRef.current = now;
           multiFaceReadingsRef.current = 0;
         }
@@ -2631,7 +2838,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           if ((now - gazeAwayStartRef.current) >= GAZE_AWAY_GRACE_MS && gazeAwayReadingsRef.current >= GAZE_MIN_READINGS) {
             triggerProctorFeedback('GAZE_AWAY', `Looked away from the screen for more than ${Math.round(GAZE_AWAY_GRACE_MS / 1000)} seconds.`, {
               confidence: 0.84,
-              metadata: { headYaw, headPitch, awayMs: now - gazeAwayStartRef.current, readings: gazeAwayReadingsRef.current },
+              metadata: { headYaw, headPitch, awayMs: now - gazeAwayStartRef.current, readings: gazeAwayReadingsRef.current, aiEngine },
             });
             gazeAwayStartRef.current = now;
             gazeAwayReadingsRef.current = 0;
@@ -2650,23 +2857,15 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   };
 
     const loop = async () => {
-      const MIN_CYCLE_MS = 500;   // ~2 detections/sec when the server is responsive
-      const MAX_CYCLE_MS = 2000;  // ease off to ~0.5/sec when it's struggling
-      let cycle = MIN_CYCLE_MS;
       while (!cancelled) {
         const started = Date.now();
         await tick();
         const took = Date.now() - started;
-        // ADAPTIVE BACKPRESSURE: when the AI service is under heavy load each tick takes longer.
-        // Instead of hammering an overloaded server (which just deepens the backlog and makes
-        // EVERYONE's violations late), ease the cadence out; when it recovers, tighten back to 2/s.
-        // This keeps detection flowing for all students instead of collapsing under contention.
-        if (took > 1200) cycle = Math.min(MAX_CYCLE_MS, cycle + 300);
-        else if (took < 500) cycle = Math.max(MIN_CYCLE_MS, cycle - 200);
-        // Pace by the time the tick took, not a flat sleep, so cadence stays steady; the
-        // single-flight `tickRunning` guard already prevents overlapping inferences.
-        const rest = cycle - took;
-        await new Promise(resolve => window.setTimeout(resolve, Math.max(120, rest)));
+        // The engine paces itself: ~1-2 readings/s in the browser (slower on a slow device or a
+        // struggling tab), 5 s with backoff on 429/503 in server fallback. The single-flight
+        // `tickRunning` guard already prevents overlapping inferences.
+        const rest = proctorEngineRef.current?.nextDelayMs(took) ?? 1000;
+        await new Promise(resolve => window.setTimeout(resolve, rest));
       }
     };
 
@@ -2683,7 +2882,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
   //     Python AI engine inside the main detection loop above (result.phoneDetected /
   //     result.anomalyObjects). No browser-side coco-ssd model runs anymore.
 
-  // 1c-live. Live proctor wall push — send a small camera snapshot + current AI status every ~2s
+  // 1c-live. Live proctor wall push — send a small camera snapshot + current AI status every ~5s
   // so a proctor can watch active candidates in near-real-time (frame-push transport). Best-effort:
   // a failed push never affects the exam. A final STOP drops the student off the wall on exit.
   useEffect(() => {
@@ -2691,9 +2890,11 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     if (permissionStatus !== 'granted' || !sessionId || !cameraCaptureRequired) return;
     let cancelled = false;
 
-    // Idle cadence keeps every candidate on the wall cheaply; when a proctor opens this candidate the
-    // server answers each push with watched=true and we ramp up to near-video, then ease back down.
-    const LIVE_IDLE_MS = 2000;
+    // Idle cadence keeps every candidate on the wall cheaply (5 s: with ~1,000 candidates online this
+    // is the wall's main write load; a tile still counts as online for 12 s). When a proctor opens this
+    // candidate the server answers each push with watched=true and we ramp up to near-video, then ease
+    // back down. The server may tune the idle cadence with idleMs (clamped to 2-30 s).
+    let liveIdleMs = 5000;
     const LIVE_WATCHED_MS = 400; // ~2.5 fps while a proctor is actively watching
     let timer: number | undefined;
 
@@ -2708,7 +2909,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       if (!image) return false;
       const s = liveStatusRef.current;
       try {
-        const res = await apiPost<{ ok?: boolean; watched?: boolean }>('live.php', {
+        const res = await apiPost<{ ok?: boolean; watched?: boolean; idleMs?: number }>('live.php', {
           action: 'PUSH',
           sessionId,
           examId: exam.id,
@@ -2728,6 +2929,9 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
           lastViolationType: lastPushedViolationRef.current,
         });
         lastPushedViolationRef.current = null; // report each violation to the wall once
+        if (typeof res?.idleMs === 'number' && Number.isFinite(res.idleMs)) {
+          liveIdleMs = Math.min(30000, Math.max(2000, res.idleMs));
+        }
         return !!res?.watched;
       } catch {
         // ignore — the wall is a live convenience, not evidence
@@ -2742,7 +2946,7 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       if (cancelled) return;
       watched = await push(watched);
       if (cancelled) return;
-      timer = window.setTimeout(tick, watched ? LIVE_WATCHED_MS : LIVE_IDLE_MS);
+      timer = window.setTimeout(tick, watched ? LIVE_WATCHED_MS : liveIdleMs);
     };
     void tick();
 
@@ -3120,18 +3324,58 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
     if (permissionStatus !== 'granted' || !sessionId || deviceBlocked) return;
     const questionIds = activeSections.flatMap(section => section.questions.map(q => q.id));
     if (questionIds.length === 0) return;
+    // Delta autosave: after the server has acknowledged a save (and said it understands deltas), only
+    // the answers / times that changed since that acknowledged save are sent — a cleared answer goes as
+    // null. Every FULL_SAVE_EVERY-th save (and the first) is a full save, as before, which re-syncs the
+    // server if anything was ever missed; the final submit always carries every answer. Nothing
+    // changed = no request at all. One save in flight at a time, so deltas can't land out of order.
+    const FULL_SAVE_EVERY = 6; // ~every 2 minutes at the 20 s cadence
+    let ackAnswers: Record<string, string> | null = null; // JSON of each answer as last acknowledged
+    let ackTimes: Record<string, number> = {};
+    let serverDelta = false;
+    let saveCount = 0;
+    let inFlight = false;
+    const enc = (v: unknown) => JSON.stringify(v === undefined ? null : v);
     const saveToServer = () => {
       if (finishOnceRef.current) return; // finish handler owns the final grade
-      void apiPost('sessions.php', {
+      if (inFlight) return;
+      const answersNow = answersRef.current as Record<string, unknown>;
+      const timesNow = { ...(questionTimesRef.current || {}) };
+      const answersSnap: Record<string, string> = {};
+      Object.keys(answersNow).forEach(k => { answersSnap[k] = enc(answersNow[k]); });
+      saveCount += 1;
+      const full = !serverDelta || ackAnswers === null || saveCount % FULL_SAVE_EVERY === 0;
+      let body: Record<string, unknown>;
+      if (full) {
+        body = { answers: answersNow, questionIds, questionTimes: timesNow };
+      } else {
+        const prev = ackAnswers || {};
+        const changed: Record<string, unknown> = {};
+        new Set([...Object.keys(prev), ...Object.keys(answersSnap)]).forEach(k => {
+          const now = answersSnap[k] ?? 'null';
+          if ((prev[k] ?? 'null') !== now) changed[k] = answersNow[k] === undefined ? null : answersNow[k];
+        });
+        const changedTimes: Record<string, number> = {};
+        Object.keys(timesNow).forEach(k => { if (ackTimes[k] !== timesNow[k]) changedTimes[k] = timesNow[k]; });
+        if (Object.keys(changed).length === 0 && Object.keys(changedTimes).length === 0) return;
+        body = { answers: changed, questionTimes: changedTimes, answersMode: 'delta' };
+      }
+      inFlight = true;
+      void apiPost<{ ok?: boolean; saved?: boolean; delta?: boolean }>('sessions.php', {
         action: 'save_progress',
         examId: exam.id,
         studentId: student.id,
-        answers: answersRef.current,
-        questionIds,
-        questionTimes: questionTimesRef.current,
+        ...body,
         // Structured answers are in the candidate view's order; the server maps them back.
         ...(exam.candidateView ? { answerSpace: 'candidate-v1' } : {}),
-      }).catch(() => {});
+      }).then(res => {
+        if (res?.saved) {
+          // Acknowledged: what was sent is now the server's copy (later edits stay "changed").
+          ackAnswers = answersSnap;
+          ackTimes = timesNow;
+          serverDelta = res.delta === true;
+        }
+      }).catch(() => {}).finally(() => { inFlight = false; });
     };
     const interval = window.setInterval(saveToServer, 20000);
     return () => window.clearInterval(interval);
@@ -3730,6 +3974,13 @@ export const ExamTake: React.FC<ExamTakeProps> = ({ exam, student, sessionId, se
       confidence: options?.confidence,
       metadata,
     };
+
+    // Evidence-clip mode: a NEW incident (counted or review-only) gets the recorded segments around
+    // it uploaded as a clip. The clip recorder applies the throttle (one clip per incident, ~1 per
+    // minute unless the incident counts) and merges incidents that land in a clip still collecting.
+    if (isNewIncident && !continuation && clipRecorderRef.current) {
+      clipRecorderRef.current.requestClip({ incidentId: incident.id, type, countsTowardLimit: counts, at: now });
+    }
 
     // Combined camera + screen evidence: always for a new incident (or frames handed in from the
     // moment the event began), refreshed at most once a minute while an incident continues.

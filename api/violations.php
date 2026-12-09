@@ -18,25 +18,62 @@ function datetime_to_ms(?string $dt): ?int {
     return $ms;
 }
 
-function ensure_violation_enum(PDO $pdo): void {
-    try {
-        $stmt = $pdo->query("SHOW COLUMNS FROM violation_logs LIKE 'type'");
-        $column = $stmt ? $stmt->fetch() : null;
-        if ($stmt) $stmt->closeCursor();
-        $type = is_array($column) ? (string)($column['Type'] ?? '') : '';
-        if (stripos($type, 'GAZE_AWAY') !== false && stripos($type, 'LOCATION_CHANGE') !== false && stripos($type, 'IDENTITY_CHANGE') !== false && stripos($type, 'SUSPICIOUS_BEHAVIOR') !== false) {
-            return;
-        }
-        $pdo->exec("ALTER TABLE violation_logs MODIFY type ENUM('TAB_SWITCH','NO_FACE','MULTIPLE_FACES','GAZE_AWAY','AUDIO_DETECTED','FULLSCREEN_EXIT','COPY_PASTE','PHONE_DETECTED','ANOMALY_OBJECT','LOCATION_CHANGE','IDENTITY_CHANGE','SUSPICIOUS_BEHAVIOR') NOT NULL");
-    } catch (Throwable $e) {
-        // Existing deployments may not allow online enum migration; insert errors will surface normally.
-    }
+/**
+ * Evidence images as files. A new violation's image (a data URL, ~100-350 KB) used to be stored in
+ * violation_logs.snapshot_base64 — on a 1,000-candidate exam that is gigabytes of LONGTEXT in the
+ * InnoDB buffer pool and binlog. New rows store the decoded image under
+ * storage/evidence/<company>/<yyyymm>/<session>-<random>.<ext> with the relative path in
+ * snapshot_path; reads rebuild the exact same data URL, so API responses are unchanged. Only a
+ * canonical base64 image data URL (what canvas.toDataURL produces) is stored as a file — it
+ * round-trips byte for byte; anything else, or a failed write, is stored in the column as before.
+ * Old rows are untouched. VIOLATION_SNAPSHOT_FILES=0 switches new rows back to the column.
+ * storage/ must not be web-served (nginx: location ^~ /storage/ { deny all; }).
+ */
+function violation_evidence_root(): string {
+    return pg_storage_dir() . DIRECTORY_SEPARATOR . 'evidence';
 }
 
-function ensure_violation_metadata_schema(PDO $pdo): void {
-    db_add_column_if_missing($pdo, 'violation_logs', 'category', "VARCHAR(32) NULL AFTER type");
-    db_add_column_if_missing($pdo, 'violation_logs', 'confidence', "DECIMAL(5,4) NULL AFTER category");
-    db_add_column_if_missing($pdo, 'violation_logs', 'metadata_json', "JSON NULL AFTER snapshot_base64");
+const VIOLATION_EVIDENCE_TYPES = ['jpeg' => 'jpg', 'png' => 'png', 'webp' => 'webp'];
+
+/** Write the image; returns the relative path for snapshot_path, or null to keep it in the column. */
+function violation_snapshot_to_file(string $dataUrl, int $companyId, int $sessionId): ?string {
+    if (preg_match('#^data:image/(jpeg|png|webp);base64,#', $dataUrl, $m) !== 1) {
+        return null;
+    }
+    $prefixLen = strlen($m[0]);
+    $b64 = substr($dataUrl, $prefixLen);
+    $bytes = base64_decode($b64, true);
+    if ($bytes === false || $bytes === '' || base64_encode($bytes) !== $b64) {
+        return null; // not canonical base64: would not round-trip exactly
+    }
+    $ext = VIOLATION_EVIDENCE_TYPES[$m[1]];
+    $rel = 'evidence/' . $companyId . '/' . gmdate('Ym') . '/' . $sessionId . '-' . bin2hex(random_bytes(8)) . '.' . $ext;
+    $abs = pg_storage_dir() . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel);
+    $dir = dirname($abs);
+    if (!is_dir($dir) && !@mkdir($dir, 0775, true) && !is_dir($dir)) {
+        error_log('[violations] cannot create ' . $dir . '; storing the snapshot in the database');
+        return null;
+    }
+    $tmp = $abs . '.tmp';
+    if (@file_put_contents($tmp, $bytes, LOCK_EX) !== strlen($bytes) || !@rename($tmp, $abs)) {
+        @unlink($tmp);
+        error_log('[violations] cannot write ' . $abs . '; storing the snapshot in the database');
+        return null;
+    }
+    return $rel;
+}
+
+/** The stored data URL for a snapshot_path, exactly as it was posted; null if missing/invalid. */
+function violation_snapshot_from_file(?string $rel): ?string {
+    if (!is_string($rel) || preg_match('#^evidence/\d+/\d{6}/[A-Za-z0-9_-]+\.(jpg|png|webp)$#', $rel, $m) !== 1) {
+        return null;
+    }
+    $bytes = @file_get_contents(pg_storage_dir() . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $rel));
+    if (!is_string($bytes) || $bytes === '') {
+        return null;
+    }
+    $mime = ['jpg' => 'jpeg', 'png' => 'png', 'webp' => 'webp'][$m[1]];
+    return 'data:image/' . $mime . ';base64,' . base64_encode($bytes);
 }
 
 function violation_category_for_type(string $type): string {
@@ -51,8 +88,11 @@ function violation_category_for_type(string $type): string {
 }
 
 $method = $_SERVER['REQUEST_METHOD'];
-ensure_violation_enum($pdo);
-ensure_violation_metadata_schema($pdo);
+// Registered in api/_schema.php ('violations'): runs only while the schema marker is stale.
+if (!pg_schema_is_current()) {
+    ensure_violation_enum($pdo);
+    ensure_violation_metadata_schema($pdo);
+}
 
 if ($method === 'GET') {
     require_staff(); // admin-only read: blocks tokenless/forged-header access
@@ -89,6 +129,12 @@ if ($method === 'GET') {
     $hasConfidence = db_column_exists($pdo, 'violation_logs', 'confidence');
     $hasMetadataJson = db_column_exists($pdo, 'violation_logs', 'metadata_json');
     $hasReviews = db_table_exists($pdo, 'violation_reviews');
+    $hasSnapshotPath = db_column_exists($pdo, 'violation_logs', 'snapshot_path');
+    $wantSnapshots = $snapshotColumn !== 'NULL AS snapshot_base64';
+    $snapshotPathColumn = $hasSnapshotPath && $wantSnapshots ? 'vl.snapshot_path' : 'NULL AS snapshot_path';
+    $hasSnapshotExpr = $hasSnapshotPath
+        ? '(vl.snapshot_base64 IS NOT NULL OR vl.snapshot_path IS NOT NULL)'
+        : '(vl.snapshot_base64 IS NOT NULL)';
 
     if ($sessionId) {
         $stmt = $pdo->prepare('SELECT
@@ -102,7 +148,8 @@ if ($method === 'GET') {
                 ' . ($hasConfidence ? 'vl.confidence' : 'NULL AS confidence') . ',
                 vl.description,
                 ' . $snapshotColumn . ',
-                (vl.snapshot_base64 IS NOT NULL) AS has_snapshot,
+                ' . $snapshotPathColumn . ',
+                ' . $hasSnapshotExpr . ' AS has_snapshot,
                 ' . ($hasMetadataJson ? 'vl.metadata_json' : 'NULL AS metadata_json') . ',
                 ' . ($hasReviews ? 'vr.decision' : 'NULL') . ' AS review_decision,
                 ' . ($hasReviews ? 'vr.note' : 'NULL') . ' AS review_note,
@@ -138,7 +185,8 @@ if ($method === 'GET') {
                 ' . ($hasConfidence ? 'vl.confidence' : 'NULL AS confidence') . ',
                 vl.description,
                 ' . $snapshotColumn . ',
-                (vl.snapshot_base64 IS NOT NULL) AS has_snapshot,
+                ' . $snapshotPathColumn . ',
+                ' . $hasSnapshotExpr . ' AS has_snapshot,
                 ' . ($hasMetadataJson ? 'vl.metadata_json' : 'NULL AS metadata_json') . ',
                 ' . ($hasReviews ? 'vr.decision' : 'NULL') . ' AS review_decision,
                 ' . ($hasReviews ? 'vr.note' : 'NULL') . ' AS review_note,
@@ -187,7 +235,8 @@ if ($method === 'GET') {
             'category' => $row['category'] ?? violation_category_for_type((string)$row['type']),
             'confidence' => isset($row['confidence']) && $row['confidence'] !== null ? (float)$row['confidence'] : null,
             'description' => $row['description'],
-            'snapshot' => $row['snapshot_base64'] ?? null,
+            // File-stored evidence (new rows) comes back as the same data URL the column would hold.
+            'snapshot' => $row['snapshot_base64'] ?? violation_snapshot_from_file($row['snapshot_path'] ?? null),
             'hasSnapshot' => !empty($row['has_snapshot']),
             'metadata' => $metadata,
             'review' => [
@@ -302,6 +351,8 @@ if ($method === 'POST') {
 
     $errors = [];
     $count = 0;
+    $snapshotFiles = (string)pg_env('VIOLATION_SNAPSHOT_FILES', '1') !== '0'
+        && db_column_exists($pdo, 'violation_logs', 'snapshot_path');
     $allowedTypes = ['TAB_SWITCH','NO_FACE','MULTIPLE_FACES','GAZE_AWAY','AUDIO_DETECTED','FULLSCREEN_EXIT','COPY_PASTE','PHONE_DETECTED','ANOMALY_OBJECT','LOCATION_CHANGE','IDENTITY_CHANGE','SUSPICIOUS_BEHAVIOR'];
     foreach ($violations as $v) {
         $type = strtoupper(trim((string)($v['type'] ?? '')));
@@ -335,11 +386,12 @@ if ($method === 'POST') {
             continue;
         }
 
+        $snapshotPath = null;
         try {
-            $stmt = $pdo->prepare('INSERT INTO violation_logs
-                (company_id, session_id, occurred_at, type, category, confidence, description, snapshot_base64, metadata_json)
-                VALUES (?, ?, FROM_UNIXTIME(?), ?, ?, ?, ?, ?, ?)');
-            $stmt->execute([
+            $snapshotPath = ($snapshotFiles && $snapshot !== null)
+                ? violation_snapshot_to_file($snapshot, (int)$companyId, (int)$sessionRowId)
+                : null;
+            $values = [
                 $companyId,
                 $sessionRowId,
                 $timestamp,
@@ -347,9 +399,17 @@ if ($method === 'POST') {
                 $category !== '' ? $category : violation_category_for_type($type),
                 $confidence,
                 $description,
-                $snapshot,
-                $metadata
-            ]);
+                $snapshotPath !== null ? null : $snapshot,
+                $metadata,
+            ];
+            if ($snapshotFiles) {
+                $values[] = $snapshotPath;
+            }
+            $stmt = $pdo->prepare('INSERT INTO violation_logs
+                (company_id, session_id, occurred_at, type, category, confidence, description, snapshot_base64, metadata_json'
+                . ($snapshotFiles ? ', snapshot_path' : '') . ')
+                VALUES (?, ?, FROM_UNIXTIME(?), ?, ?, ?, ?, ?, ?' . ($snapshotFiles ? ', ?' : '') . ')');
+            $stmt->execute($values);
             $count++;
             audit_log($pdo, [
                 'companyId' => $companyId,
@@ -362,6 +422,9 @@ if ($method === 'POST') {
                 'metadata' => ['description' => $description, 'category' => $category, 'confidence' => $confidence]
             ]);
         } catch (Throwable $e) {
+            if (is_string($snapshotPath)) {
+                @unlink(pg_storage_dir() . DIRECTORY_SEPARATOR . str_replace('/', DIRECTORY_SEPARATOR, $snapshotPath));
+            }
             $errors[] = $e->getMessage();
         }
     }

@@ -49,11 +49,18 @@ function recompute_session_score_from_stored_answers(PDO $pdo, int $sessionId): 
  * $questionIds must be the SERVER's list (exam_served_question_ids()), never the browser's.
  * $candidateView: the answers use the candidate view's order (exam_candidate_question_view()) and
  * are mapped back to the stored order for $studentId before grading/storing.
+ * $answerIds (delta autosave): when given, only these question ids get their answer row (re)written —
+ * the others are left exactly as stored; time rows are still written for every id in $questionIds
+ * that has a time. The returned totals then cover only the rewritten rows, so a delta caller reads
+ * the attempt's totals back with session_stored_totals(). null = every question (full save/submit).
+ * All rows go out as one multi-row INSERT .. ON DUPLICATE KEY UPDATE per table (was one statement
+ * per question per table).
  */
-function grade_and_store_answers(PDO $pdo, $companyId, string $examId, int $sessionId, $answers, $questionIds, $questionTimes, string $studentId = '', bool $candidateView = false): array {
+function grade_and_store_answers(PDO $pdo, $companyId, string $examId, int $sessionId, $answers, $questionIds, $questionTimes, string $studentId = '', bool $candidateView = false, ?array $answerIds = null): array {
     if (!is_array($answers) || !is_array($questionIds)) {
         return [0, 0, 0];
     }
+    $answerIdSet = $answerIds === null ? null : array_fill_keys(array_map('strval', $answerIds), true);
     $questionIds = array_values(array_filter(array_unique($questionIds), function ($id) {
         return is_string($id) && $id !== '';
     }));
@@ -70,16 +77,8 @@ function grade_and_store_answers(PDO $pdo, $companyId, string $examId, int $sess
     $questions = $qStmt->fetchAll();
     $qStmt->closeCursor();
 
-    $insert = $pdo->prepare('INSERT INTO session_answers (session_id, question_id, answer_text, answer_option_index, answer_json, is_correct, awarded_marks)
-                             VALUES (?, ?, ?, ?, ?, ?, ?)
-                             ON DUPLICATE KEY UPDATE answer_text = VALUES(answer_text),
-                                                     answer_option_index = VALUES(answer_option_index),
-                                                     answer_json = VALUES(answer_json),
-                                                     is_correct = VALUES(is_correct),
-                                                     awarded_marks = VALUES(awarded_marks)');
-    $insertTime = $pdo->prepare('INSERT INTO session_question_times (session_id, question_id, seconds_spent)
-                                 VALUES (?, ?, ?)
-                                 ON DUPLICATE KEY UPDATE seconds_spent = VALUES(seconds_spent)');
+    $answerRows = [];
+    $timeRows = [];
 
     $totalScore = 0;
     $maxScore = 0;
@@ -87,6 +86,12 @@ function grade_and_store_answers(PDO $pdo, $companyId, string $examId, int $sess
 
     foreach ($questions as $q) {
         $qid = $q['id'];
+        if (is_array($questionTimes) && array_key_exists($qid, $questionTimes) && is_numeric($questionTimes[$qid])) {
+            $timeRows[] = [$sessionId, $qid, (int)$questionTimes[$qid]];
+        }
+        if ($answerIdSet !== null && !isset($answerIdSet[(string)$qid])) {
+            continue; // delta save: this answer did not change, its stored row stays as it is
+        }
         $qType = $q['type'];
         $marks = (int)$q['marks'];
         $maxScore += $marks;
@@ -156,17 +161,66 @@ function grade_and_store_answers(PDO $pdo, $companyId, string $examId, int $sess
             }
         }
 
-        $insert->execute([$sessionId, $qid, $answerText, $answerOptionIndex, $answerJson, $isCorrect, $awarded]);
+        $answerRows[] = [$sessionId, $qid, $answerText, $answerOptionIndex, $answerJson, $isCorrect, $awarded];
+    }
 
-        if (is_array($questionTimes) && array_key_exists($qid, $questionTimes)) {
-            $seconds = $questionTimes[$qid];
-            if (is_numeric($seconds)) {
-                $insertTime->execute([$sessionId, $qid, (int)$seconds]);
-            }
-        }
+    foreach (array_chunk($answerRows, 200) as $chunk) {
+        $stmt = $pdo->prepare('INSERT INTO session_answers (session_id, question_id, answer_text, answer_option_index, answer_json, is_correct, awarded_marks)
+                               VALUES ' . implode(',', array_fill(0, count($chunk), '(?, ?, ?, ?, ?, ?, ?)')) . '
+                               ON DUPLICATE KEY UPDATE answer_text = VALUES(answer_text),
+                                                       answer_option_index = VALUES(answer_option_index),
+                                                       answer_json = VALUES(answer_json),
+                                                       is_correct = VALUES(is_correct),
+                                                       awarded_marks = VALUES(awarded_marks)');
+        $stmt->execute(array_merge(...$chunk));
+        $stmt->closeCursor();
+    }
+    foreach (array_chunk($timeRows, 300) as $chunk) {
+        $stmt = $pdo->prepare('INSERT INTO session_question_times (session_id, question_id, seconds_spent)
+                               VALUES ' . implode(',', array_fill(0, count($chunk), '(?, ?, ?)')) . '
+                               ON DUPLICATE KEY UPDATE seconds_spent = VALUES(seconds_spent)');
+        $stmt->execute(array_merge(...$chunk));
+        $stmt->closeCursor();
     }
 
     return [$totalScore, $maxScore, $answeredCount];
+}
+
+/**
+ * [totalScore, maxScore, answeredCount] of the STORED answers over the served questions — the same
+ * sums grade_and_store_answers() returns for a full save (marks of the served questions that are on
+ * the exam, awarded marks of their stored rows). Used after a delta autosave, which rewrites only the
+ * changed rows.
+ */
+function session_stored_totals(PDO $pdo, string $examId, int $sessionId, array $servedIds): array {
+    $servedIds = array_values(array_filter(array_unique($servedIds), static fn($id) => is_string($id) && $id !== ''));
+    if (count($servedIds) === 0) {
+        return [0, 0, 0];
+    }
+    $ph = implode(',', array_fill(0, count($servedIds), '?'));
+    $stmt = $pdo->prepare("SELECT q.marks, sa.awarded_marks,
+                                  (sa.answer_option_index IS NOT NULL
+                                   OR (sa.answer_text IS NOT NULL AND sa.answer_text <> '')
+                                   OR sa.answer_json IS NOT NULL) AS answered
+                             FROM exam_questions eq
+                             JOIN questions q ON q.id = eq.question_id
+                             LEFT JOIN session_answers sa ON sa.session_id = ? AND sa.question_id = q.id
+                            WHERE eq.exam_id = ? AND q.id IN ($ph)");
+    $stmt->execute(array_merge([$sessionId, $examId], $servedIds));
+    $total = 0;
+    $max = 0;
+    $answered = 0;
+    foreach ($stmt->fetchAll() as $r) {
+        $max += (int)$r['marks'];
+        if ($r['awarded_marks'] !== null) {
+            $total += (float)$r['awarded_marks'];
+        }
+        if ((int)$r['answered'] === 1) {
+            $answered++;
+        }
+    }
+    $stmt->closeCursor();
+    return [$total, $max, $answered];
 }
 
 /**
@@ -357,69 +411,6 @@ function normalize_summary_for_log($summary): ?array {
     return $summary;
 }
 
-function ensure_session_security_schema(PDO $pdo): void {
-    db_add_column_if_missing($pdo, 'exam_sessions', 'device_metadata_json', 'JSON NULL AFTER device_fingerprint');
-    db_add_column_if_missing($pdo, 'exam_sessions', 'location_lat', 'DECIMAL(10,7) NULL AFTER location');
-    db_add_column_if_missing($pdo, 'exam_sessions', 'location_lng', 'DECIMAL(10,7) NULL AFTER location_lat');
-    db_add_column_if_missing($pdo, 'exam_sessions', 'location_accuracy_m', 'INT NULL AFTER location_lng');
-    db_add_column_if_missing($pdo, 'exam_sessions', 'mac_address', 'VARCHAR(32) NULL AFTER device_metadata_json');
-    db_add_column_if_missing($pdo, 'exam_sessions', 'mac_bound', 'TINYINT(1) NOT NULL DEFAULT 0 AFTER mac_address');
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_location_logs (
-      id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      company_id             INT NOT NULL DEFAULT 1,
-      session_id             BIGINT UNSIGNED NOT NULL,
-      exam_id                VARCHAR(64) NOT NULL,
-      student_id             VARCHAR(64) NOT NULL,
-      latitude               DECIMAL(10,7) NULL,
-      longitude              DECIMAL(10,7) NULL,
-      accuracy_m             INT NULL,
-      location_label         VARCHAR(255) NULL,
-      distance_from_start_m  INT NULL,
-      flagged                TINYINT(1) NOT NULL DEFAULT 0,
-      created_at             TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      INDEX idx_location_session (session_id, created_at),
-      INDEX idx_location_flagged (company_id, flagged, created_at)
-    ) ENGINE=InnoDB");
-    $pdo->exec("CREATE TABLE IF NOT EXISTS exam_access_requests (
-      id                     BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-      company_id             INT NOT NULL DEFAULT 1,
-      exam_id                VARCHAR(64) NOT NULL,
-      student_id             VARCHAR(64) NOT NULL,
-      session_id             BIGINT UNSIGNED NULL,
-      status                 ENUM('PENDING','GRANTED','REVOKED') NOT NULL DEFAULT 'PENDING',
-      reason                 TEXT NULL,
-      violation_summary_json JSON NULL,
-      review_note            TEXT NULL,
-      reviewed_by            VARCHAR(64) NULL,
-      requested_at           TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-      reviewed_at            TIMESTAMP NULL DEFAULT NULL,
-      INDEX idx_access_request_lookup (company_id, exam_id, student_id, status),
-      INDEX idx_access_request_created (requested_at)
-    ) ENGINE=InnoDB");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'request_type', "VARCHAR(32) NOT NULL DEFAULT 'REATTEMPT' AFTER session_id");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'previous_device_fingerprint', "VARCHAR(128) NULL AFTER reason");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'new_device_fingerprint', "VARCHAR(128) NULL AFTER previous_device_fingerprint");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'previous_device_json', "JSON NULL AFTER new_device_fingerprint");
-    db_add_column_if_missing($pdo, 'exam_access_requests', 'new_device_json', "JSON NULL AFTER previous_device_json");
-}
-
-function ensure_location_violation_support(PDO $pdo): void {
-    try {
-        $stmt = $pdo->query("SHOW COLUMNS FROM violation_logs LIKE 'type'");
-        $column = $stmt ? $stmt->fetch() : null;
-        if ($stmt) $stmt->closeCursor();
-        $type = is_array($column) ? (string)($column['Type'] ?? '') : '';
-        if (stripos($type, 'LOCATION_CHANGE') === false) {
-            $pdo->exec("ALTER TABLE violation_logs MODIFY type ENUM('TAB_SWITCH','NO_FACE','MULTIPLE_FACES','GAZE_AWAY','AUDIO_DETECTED','FULLSCREEN_EXIT','COPY_PASTE','PHONE_DETECTED','ANOMALY_OBJECT','LOCATION_CHANGE') NOT NULL");
-        }
-    } catch (Throwable $e) {
-        // Best effort only.
-    }
-    db_add_column_if_missing($pdo, 'violation_logs', 'category', "VARCHAR(32) NULL AFTER type");
-    db_add_column_if_missing($pdo, 'violation_logs', 'confidence', "DECIMAL(5,4) NULL AFTER category");
-    db_add_column_if_missing($pdo, 'violation_logs', 'metadata_json', "JSON NULL AFTER snapshot_base64");
-}
-
 function normalize_device_metadata($raw): ?array {
     if (!is_array($raw)) return null;
     $out = [];
@@ -454,60 +445,111 @@ function distance_m(?float $lat1, ?float $lng1, ?float $lat2, ?float $lng2): ?in
 }
 
 $method = $_SERVER['REQUEST_METHOD'];
-ensure_session_security_schema($pdo);
+// Registered in api/_schema.php ('sessions'): runs only while the schema marker is stale.
+if (!pg_schema_is_current()) {
+    ensure_session_security_schema($pdo);
+}
 
 if ($method === 'GET') {
     require_staff();
     $companyId = require_company_id();
-    $stmt = $pdo->prepare("SELECT
-        es.exam_id,
-        es.student_id,
-        es.start_time,
-        es.end_time,
-        es.status,
-        es.ip_address,
-        es.user_agent,
-        es.device_fingerprint,
-        es.device_metadata_json,
-        es.mac_address,
-        es.mac_bound,
-        es.location,
-        es.location_lat,
-        es.location_lng,
-        es.location_accuracy_m,
-        EXISTS(
-            SELECT 1 FROM exam_access_logs l
-            WHERE l.company_id = es.company_id
-              AND l.exam_id = es.exam_id
-              AND l.student_id = es.student_id
-              AND l.action = 'RECONNECT'
-              AND l.status = 'WARN_IP'
-              AND l.created_at >= es.start_time
-        ) AS ip_change_detected,
-        EXISTS(
-            SELECT 1 FROM exam_access_logs l
-            WHERE l.company_id = es.company_id
-              AND l.exam_id = es.exam_id
-              AND l.student_id = es.student_id
-              AND l.action = 'RECONNECT'
-              AND l.status IN ('WARN_DEVICE','DENY_DEVICE')
-              AND l.created_at >= es.start_time
-        ) AS device_change_detected,
-        EXISTS(
-            SELECT 1 FROM exam_location_logs ll
-            WHERE ll.company_id = es.company_id
-              AND ll.session_id = es.id
-              AND ll.flagged = 1
-        ) AS location_change_detected
-      FROM exam_sessions es
-      WHERE es.company_id = ?
-      ORDER BY es.start_time DESC");
-    $stmt->execute([$companyId]);
+
+    // view=recent (Monitoring): attempts still running + those started in the last 24 h, newest first,
+    //   at most `limit` rows. view=older&before=<startMs>:<id>: the next `limit` rows older than that
+    //   cursor, any status ("Load older"). Both answer {sessions, hasMore, nextBefore}.
+    // No view (the app-wide list, Dashboard, older cached pages): every session, as before.
+    // The IP / device / location flags used to be three correlated EXISTS subqueries per row; they are
+    // now two grouped reads merged here (same answers: "a matching log at or after the attempt's start"
+    // is "the latest matching log is at or after the start").
+    $view = (string)($_GET['view'] ?? '');
+    $paged = $view === 'recent' || $view === 'older';
+    $limit = max(1, min(1000, (int)($_GET['limit'] ?? 300)));
+    $where = 'es.company_id = ?';
+    $params = [$companyId];
+    if ($view === 'recent') {
+        $hours = max(1, min(24 * 30, (int)($_GET['hours'] ?? 24)));
+        $where .= " AND (es.status = 'IN_PROGRESS' OR es.start_time >= NOW(3) - INTERVAL {$hours} HOUR)";
+    } elseif ($view === 'older') {
+        $before = (string)($_GET['before'] ?? '');
+        if (preg_match('/^(\d{1,15}):(\d{1,20})$/', $before, $m) === 1) {
+            $beforeTime = gmdate('Y-m-d H:i:s', intdiv((int)$m[1], 1000)) . '.' . str_pad((string)((int)$m[1] % 1000), 3, '0', STR_PAD_LEFT);
+            $where .= ' AND (es.start_time < ? OR (es.start_time = ? AND es.id < ?))';
+            array_push($params, $beforeTime, $beforeTime, (int)$m[2]);
+        }
+    }
+    $sql = "SELECT es.id, es.exam_id, es.student_id, es.start_time, es.end_time, es.status, es.ip_address,
+                   es.user_agent, es.device_fingerprint, es.device_metadata_json, es.mac_address, es.mac_bound,
+                   es.location, es.location_lat, es.location_lng, es.location_accuracy_m
+              FROM exam_sessions es
+             WHERE {$where}
+             ORDER BY es.start_time DESC" . ($paged ? ', es.id DESC LIMIT ' . ($limit + 1) : '');
+    $stmt = $pdo->prepare($sql);
+    $stmt->execute($params);
     $rows = $stmt->fetchAll();
     $stmt->closeCursor();
+    $hasMore = false;
+    if ($paged && count($rows) > $limit) {
+        $hasMore = true;
+        $rows = array_slice($rows, 0, $limit);
+    }
 
-    $sessions = array_map(function ($row) {
-        return [
+    $ipAt = [];
+    $deviceAt = [];
+    $locationFlagged = [];
+    $latestStart = [];
+    if (count($rows) > 0) {
+        $examIds = array_values(array_unique(array_map(static fn($r) => (string)$r['exam_id'], $rows)));
+        $examFilterSql = $paged ? ' AND exam_id IN (' . implode(',', array_fill(0, count($examIds), '?')) . ')' : '';
+        $examFilterParams = $paged ? $examIds : [];
+
+        $logStmt = $pdo->prepare("SELECT exam_id, student_id,
+                                         MAX(CASE WHEN status = 'WARN_IP' THEN created_at END) AS ip_at,
+                                         MAX(CASE WHEN status IN ('WARN_DEVICE','DENY_DEVICE') THEN created_at END) AS device_at
+                                    FROM exam_access_logs
+                                   WHERE company_id = ? AND action = 'RECONNECT'
+                                     AND status IN ('WARN_IP','WARN_DEVICE','DENY_DEVICE'){$examFilterSql}
+                                   GROUP BY exam_id, student_id");
+        $logStmt->execute(array_merge([$companyId], $examFilterParams));
+        foreach ($logStmt->fetchAll() as $l) {
+            $key = $l['exam_id'] . "\x1F" . $l['student_id'];
+            if ($l['ip_at'] !== null) $ipAt[$key] = (string)$l['ip_at'];
+            if ($l['device_at'] !== null) $deviceAt[$key] = (string)$l['device_at'];
+        }
+        $logStmt->closeCursor();
+
+        $sessionIds = array_map(static fn($r) => (int)$r['id'], $rows);
+        $locSql = 'SELECT DISTINCT session_id FROM exam_location_logs WHERE company_id = ? AND flagged = 1'
+            . ($paged ? ' AND session_id IN (' . implode(',', array_fill(0, count($sessionIds), '?')) . ')' : '');
+        $locStmt = $pdo->prepare($locSql);
+        $locStmt->execute(array_merge([$companyId], $paged ? $sessionIds : []));
+        foreach ($locStmt->fetchAll() as $l) {
+            $locationFlagged[(int)$l['session_id']] = true;
+        }
+        $locStmt->closeCursor();
+
+        if ($paged) {
+            // Whether each row is its candidate's latest attempt — "Renew" acts on the latest attempt, and
+            // a partial list can't tell on its own.
+            $latestStmt = $pdo->prepare('SELECT exam_id, student_id, MAX(start_time) AS latest FROM exam_sessions
+                                          WHERE company_id = ? AND exam_id IN (' . implode(',', array_fill(0, count($examIds), '?')) . ')
+                                          GROUP BY exam_id, student_id');
+            $latestStmt->execute(array_merge([$companyId], $examIds));
+            foreach ($latestStmt->fetchAll() as $l) {
+                $latestStart[$l['exam_id'] . "\x1F" . $l['student_id']] = (string)$l['latest'];
+            }
+            $latestStmt->closeCursor();
+        }
+    }
+
+    // MySQL compared TIMESTAMP created_at >= DATETIME(3) start_time; both come back as UTC
+    // 'Y-m-d H:i:s[.fff]' strings, whose lexical order is the same comparison.
+    $atOrAfter = static fn(?string $logAt, ?string $start): bool => $logAt !== null && $start !== null && strcmp($logAt, $start) >= 0;
+
+    $sessions = array_map(function ($row) use ($ipAt, $deviceAt, $locationFlagged, $latestStart, $paged, $atOrAfter) {
+        $key = $row['exam_id'] . "\x1F" . $row['student_id'];
+        $start = $row['start_time'] !== null ? (string)$row['start_time'] : null;
+        $out = [
+            'id' => (int)$row['id'],
             'examId' => $row['exam_id'],
             'studentId' => $row['student_id'],
             'startTime' => datetime_to_ms($row['start_time']) ?? 0,
@@ -522,12 +564,24 @@ if ($method === 'GET') {
             'locationLat' => isset($row['location_lat']) ? (float)$row['location_lat'] : null,
             'locationLng' => isset($row['location_lng']) ? (float)$row['location_lng'] : null,
             'locationAccuracy' => isset($row['location_accuracy_m']) ? (int)$row['location_accuracy_m'] : null,
-            'ipChangeDetected' => !empty($row['ip_change_detected']),
-            'deviceChangeDetected' => !empty($row['device_change_detected']),
-            'locationChangeDetected' => !empty($row['location_change_detected']),
+            'ipChangeDetected' => $atOrAfter($ipAt[$key] ?? null, $start),
+            'deviceChangeDetected' => $atOrAfter($deviceAt[$key] ?? null, $start),
+            'locationChangeDetected' => isset($locationFlagged[(int)$row['id']]),
         ];
+        if ($paged) {
+            $out['isLatestAttempt'] = !isset($latestStart[$key]) || strcmp((string)$latestStart[$key], (string)$start) <= 0;
+        }
+        return $out;
     }, $rows);
 
+    if ($paged) {
+        $last = end($rows);
+        json_response([
+            'sessions' => $sessions,
+            'hasMore' => $hasMore,
+            'nextBefore' => $last ? ((datetime_to_ms($last['start_time']) ?? 0) . ':' . (int)$last['id']) : null,
+        ]);
+    }
     json_response(['sessions' => $sessions]);
 }
 
@@ -1092,7 +1146,9 @@ if ($method === 'POST') {
     }
 
     if ($action === 'location') {
-        ensure_location_violation_support($pdo);
+        if (!pg_schema_is_current()) {
+            ensure_location_violation_support($pdo);
+        }
         $sessionId = isset($payload['sessionId']) ? (int)$payload['sessionId'] : 0;
         $geo = normalize_geo($payload['geoLocation'] ?? $payload);
         if ($sessionId <= 0 || $geo['lat'] === null || $geo['lng'] === null) {
@@ -1195,11 +1251,32 @@ if ($method === 'POST') {
                 $pdo->rollBack();
                 json_response(['ok' => true, 'saved' => false, 'reason' => 'TIME_UP']);
             }
-            [$totalScore, $maxScore, $answeredCount] = grade_and_store_answers(
-                $pdo, $companyId, (string)$examId, $sessionId,
-                $payload['answers'] ?? null, exam_served_question_ids($pdo, (string)$examId, $sessionId), $payload['questionTimes'] ?? null,
-                (string)$studentId, ($payload['answerSpace'] ?? '') === 'candidate-v1'
-            );
+            $servedIds = exam_served_question_ids($pdo, (string)$examId, $sessionId);
+            $saveAnswers = $payload['answers'] ?? null;
+            $saveTimes = $payload['questionTimes'] ?? null;
+            $candidateView = ($payload['answerSpace'] ?? '') === 'candidate-v1';
+            if (($payload['answersMode'] ?? '') === 'delta' && is_array($saveAnswers)) {
+                // Delta autosave (current exam page): only the answers that changed since the last
+                // acknowledged save — a key present with null/'' means the candidate cleared it. Every
+                // other stored row is left alone; it was written by an earlier save (the page always
+                // starts with, and periodically repeats, a full save). Older pages send the full set
+                // without answersMode and take the branch below, exactly as before.
+                $changedIds = array_values(array_intersect($servedIds, array_map('strval', array_keys($saveAnswers))));
+                $timeIds = is_array($saveTimes) ? array_values(array_intersect($servedIds, array_map('strval', array_keys($saveTimes)))) : [];
+                $touchIds = array_values(array_unique(array_merge($changedIds, $timeIds)));
+                if (count($touchIds) > 0) {
+                    grade_and_store_answers(
+                        $pdo, $companyId, (string)$examId, $sessionId,
+                        $saveAnswers, $touchIds, $saveTimes, (string)$studentId, $candidateView, $changedIds
+                    );
+                }
+                [$totalScore, $maxScore, $answeredCount] = session_stored_totals($pdo, (string)$examId, $sessionId, $servedIds);
+            } else {
+                [$totalScore, $maxScore, $answeredCount] = grade_and_store_answers(
+                    $pdo, $companyId, (string)$examId, $sessionId,
+                    $saveAnswers, $servedIds, $saveTimes, (string)$studentId, $candidateView
+                );
+            }
             if ($maxScore > 0) {
                 $update = $pdo->prepare('UPDATE exam_sessions SET total_score = ?, max_score = ? WHERE id = ? AND company_id = ?');
                 $update->execute([$totalScore, $maxScore, $sessionId, $companyId]);
@@ -1211,7 +1288,9 @@ if ($method === 'POST') {
             }
             throw $e;
         }
-        json_response(['ok' => true, 'saved' => true, 'answered' => $answeredCount]);
+        // delta: tells the page this server accepts answersMode=delta (it only sends deltas after
+        // seeing this, so a new page talking to an older server keeps sending full saves).
+        json_response(['ok' => true, 'saved' => true, 'answered' => $answeredCount, 'delta' => true]);
     }
 
     if ($action === 'terminate') {
@@ -1235,7 +1314,9 @@ if ($method === 'POST') {
         }
 
         $sessionId = (int)$session['id'];
-        db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+        if (!pg_schema_is_current()) {
+            db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+        }
         if (($session['status'] ?? '') === 'IN_PROGRESS') {
             // Grade whatever the candidate attended before being blocked, so the terminated attempt
             // shows the real score of answered questions (not a blank row). A terminated attempt is
@@ -1360,7 +1441,9 @@ if ($method === 'POST') {
             // completed (possibly passing) result: the attempt is ended as a violation block instead.
             $breach = session_violation_limit_breach($pdo, (string)$examId, $sessionId);
             if ($breach !== null) {
-                db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+                if (!pg_schema_is_current()) {
+                    db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+                }
                 $reason = "Violation limit reached ({$breach}) — submission recorded as terminated.";
                 $term = $pdo->prepare("UPDATE exam_sessions SET status = 'TERMINATED', end_time = NOW(3), passed = 0,
                                               total_score = ?, max_score = ?, termination_reason = ?
@@ -1454,7 +1537,9 @@ if ($method === 'POST') {
         // check at all, so a candidate could "renew" their own COMPLETED attempt and retake the exam
         // as many times as they liked, or end a classmate's live attempt.
         $resetActorRole = require_role(['ADMIN', 'PROCTOR'], $payload);
-        db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+        if (!pg_schema_is_current()) {
+            db_add_column_if_missing($pdo, 'exam_sessions', 'termination_reason', 'VARCHAR(255) NULL AFTER passed');
+        }
 
         $sessionStmt = $pdo->prepare("SELECT id, status
                                       FROM exam_sessions
